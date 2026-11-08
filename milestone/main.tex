@@ -1,0 +1,192 @@
+\documentclass{article}
+
+% CS230 project milestone, built on the official NeurIPS 2026 style file.
+\PassOptionsToPackage{numbers,compress}{natbib}
+\usepackage[final]{neurips_2026}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{hyperref}
+\usepackage{url}
+\usepackage{booktabs}
+\usepackage{amsfonts}
+\usepackage{amsmath}
+\usepackage{nicefrac}
+\usepackage{microtype}
+\usepackage{xcolor}
+\usepackage{graphicx}
+\usepackage{subcaption}
+\newcommand{\pagelimit}{3}
+% Placeholder for numbers that come from the runs; must not survive into the PDF we submit.
+\newcommand{\tbd}[1]{\textcolor{red}{[#1]}}
+
+\title{Learning to Rank LLM Requests by Response Length\\with a Latency-Aligned Loss}
+
+\author{%
+  Sameer Hussain \\
+  \texttt{\tbd{sunetid}@stanford.edu} \\
+  \And
+  Shannon \tbd{Last name} \\
+  \texttt{\tbd{sunetid}@stanford.edu} \\
+}
+
+\begin{document}
+
+\maketitle
+
+\section{Introduction}
+LLM servers usually answer requests first-come-first-served (FCFS), so a quick question
+queued behind a 2,000-token essay waits for the whole essay. Serving the shortest request
+first removes this head-of-line blocking, but a response's length is unknown until
+generation ends. We therefore learn to \emph{rank} waiting requests by expected response
+length. The input to our method is a user prompt and the name of the answering LLM. A
+fine-tuned DistilBERT encoder~\cite{sanh2019distilbert} outputs a scalar score, and the
+scheduler serves the lowest score first.
+
+Prior predictors regress the length with a BERT proxy~\cite{qiu2024ssjf}, classify it into
+buckets~\cite{jin2023s3}, rank with ListMLE~\cite{fu2024efficient}, or ask the LLM itself to
+estimate it~\cite{zheng2023response}. Each of these objectives treats misordering replies of
+300 and 310 tokens the same as misordering 50 and 2,000 tokens, although the second mistake
+costs the queue 195 times more. Our contribution is a pairwise loss whose pair
+weights equal the latency a misordering adds, in the spirit of LambdaRank, which scales pair
+gradients by the change in a ranking metric~\cite{burges2006lambdarank}. The topic is unchanged
+since the proposal. We added a TF-IDF baseline, the SSJF related work~\cite{qiu2024ssjf}, and a
+check of how noisy the length labels are.
+
+\section{Dataset}
+We use LMSYS-Chat-1M~\cite{zheng2024lmsys}: one million real conversations with 25 LLMs,
+public on Hugging Face under a click-through license. Each conversation names the answering
+model, so labels are free: the token count of the first reply. We keep the first user turn
+and first assistant reply of English conversations, and drop empty replies and server error
+messages such as ``NETWORK ERROR DUE TO HIGH TRAFFIC''. All lengths are counted with one fixed
+tokenizer (GPT-2~\cite{radford2019gpt2}) so labels are comparable across models. We normalize
+each prompt (Unicode NFKC, lowercase, collapsed whitespace), keep one reply per (prompt,
+model), and assign 80/10/10 train/validation/test splits by a hash of the normalized prompt,
+so every copy of a common prompt such as ``hi'' falls in one split for all models.
+\tbd{Funnel: N raw $\rightarrow$ N English first turns $\rightarrow$ N after error/empty filtering
+$\rightarrow$ N after deduplication.} This leaves \tbd{N / N / N} train/validation/test pairs.
+The six most frequent models are \tbd{list}; \tbd{model} alone has \tbd{N} training pairs and is
+our primary model. The encoder sees the prompt truncated to 512 DistilBERT tokens.
+
+Figure~\ref{fig:lengths} shows the reply-length distributions. \tbd{Describe: heavy right
+tail, medians, and any spike at a generation cap (share of replies at the cap per model).
+A cap censors labels: capped replies tie at the top.}
+
+\textbf{How noisy are the labels?} Resampling a prompt changes its reply length, which limits
+any predictor. Before deduplication, \tbd{N} (prompt, model) groups have two or more replies.
+Using one reply's length to rank the other gives Kendall $\tau_b=\tbd{x}$ and a length-weighted
+pairwise accuracy of \tbd{x}, a rough ceiling for any prompt-only predictor. These repeated
+prompts are short and generic (median \tbd{N} tokens), so the ceiling is approximate.
+\tbd{Cross-model check: Spearman correlation of reply lengths for the same prompt across model
+pairs ranges from x to y, so lengths are partly model specific.}
+
+\section{Approach}
+\textbf{Scheduling objective.} If $n$ waiting requests with lengths $L_1,\dots,L_n$ are served
+one at a time, the total completion time is $\sum_i L_i + \sum_{i<j} L_{\text{first}(i,j)}$,
+where $\text{first}(i,j)$ is whichever of the pair is served first. Shortest-first therefore
+minimizes total waiting~\cite{conway1967scheduling}, and any other order adds exactly
+$\sum |L_i - L_j|$ over the pairs it misorders. The cost of a ranking error grows with the
+length gap, which Kendall's $\tau$, ListMLE~\cite{xia2008listmle} and bucket
+classification~\cite{jin2023s3} all ignore.
+
+\textbf{Loss.} A DistilBERT encoder (\texttt{distilbert-base-uncased}) with mean pooling,
+dropout 0.1 and a linear head maps prompt $x_i$ to a score $s_i$. Over all pairs in a batch
+that share an answering model and have $L_i<L_j$, we minimize
+\begin{equation}
+\mathcal{L}(\theta) = \sum_{(i,j):\,L_i<L_j} w_{ij}\,\log\!\left(1+e^{s_i - s_j}\right),
+\qquad
+w_{ij} = \frac{L_j - L_i}{\sum_{(k,l):\,L_k<L_l} (L_l - L_k)} .
+\label{eq:loss}
+\end{equation}
+Setting $w_{ij}$ to a constant recovers the RankNet pairwise loss~\cite{burges2005ranknet},
+which isolates the effect of the weighting.
+
+\textbf{Baselines.} All learned methods share the encoder, head and training schedule and
+differ only in the loss: MSE on standardized $\log(1+L)$ (the regression variant of
+SSJF~\cite{qiu2024ssjf}), 10-bucket classification scored by the expected bucket
+index~\cite{jin2023s3}, ListMLE~\cite{fu2024efficient}, and unweighted pairwise. Cheaper
+baselines are random order (equivalent to FCFS in expectation), linear regression of
+$\log(1+L)$ on prompt length, and TF-IDF word $n$-grams with ridge
+regression~\cite{pedregosa2011sklearn}. The oracle ranks by true length.
+
+\textbf{Training.} AdamW~\cite{loshchilov2019adamw} with learning rate $3\times10^{-5}$, weight
+decay 0.01, batch size 32, 6\% linear warmup then linear decay, one epoch over \tbd{100k}
+training prompts of the primary model, mixed precision on one NVIDIA T4 (Google Colab). We use
+PyTorch~\cite{paszke2019pytorch} and Hugging Face Transformers~\cite{wolf2020transformers}; the
+losses, training loop, metrics and simulator are our own.
+
+\textbf{Evaluation.} The primary metric is mean and p90 latency (arrival to completion) in a
+discrete-event simulator of one non-preemptive server. Requests are drawn from the test set,
+arrive as a Poisson process at load $\rho$, and take service time proportional to their true
+length. For each load we run 20 seeds of 20{,}000 requests and give every policy the same
+requests and arrival times. We validated the simulator against queueing theory: FCFS matches the
+Pollaczek--Khinchine mean wait~\cite{kleinrock1975queueing} within 0.6\%, and shortest-first
+with true lengths matches the non-preemptive SJF formula~\cite{conway1967scheduling} within
+0.3\%. Secondary metrics are Kendall $\tau_b$ and length-weighted pairwise accuracy (the
+weighted fraction of correctly ordered pairs; one minus it, doubled, is the batch regret
+relative to random order). Comparisons use a paired bootstrap over seeds.
+
+\textbf{Remaining work.} In order: (1) tune the weighted loss (learning rate, batch size,
+since it sets how many pairs each step sees, and a log-gap weight variant) with three seeds per
+setting; (2) train on the full training set for the top four models, both one predictor per
+model and one predictor conditioned on the model name, and fill the train-model $\times$
+test-model transfer matrix including held-out models; (3) extend the simulator to $k$
+concurrent slots as a proxy for continuous batching and check that the ranking of methods
+holds; (4) error analysis of the most costly misordered pairs.
+
+\section{Partial Results}
+\tbd{Table~\ref{tab:results} and Figure~\ref{fig:latency}: describe what ran, numbers, and
+whether the weighted loss beats ListMLE at $\rho=0.9$ with the bootstrap interval. Note any
+surprise and the planned change.}
+
+\begin{table}[h]
+  \centering
+  \small
+  \begin{tabular}{lcccc}
+    \toprule
+    Method & Kendall $\tau_b$ & Weighted pair acc. & Mean lat./oracle & p90 lat./oracle \\
+    \midrule
+    % rows generated by lenrank.evaluate (results/eval/table_rows.tex)
+    \tbd{rows} & & & & \\
+    \bottomrule
+  \end{tabular}
+  \caption{Held-out test results for \tbd{model}. Latency columns are from the simulator at
+  load $\rho=0.9$, as ratios to the oracle (lower is better).}
+  \label{tab:results}
+\end{table}
+
+\begin{figure}[h]
+  \centering
+  \begin{subfigure}{0.40\linewidth}
+    \centering
+    % \includegraphics[width=\linewidth]{figures/length_hist.pdf}
+    \fbox{\parbox{0.9\linewidth}{\centering\tbd{length histogram}}}
+    \caption{Reply lengths (GPT-2 tokens).}
+    \label{fig:lengths}
+  \end{subfigure}\hfill
+  \begin{subfigure}{0.58\linewidth}
+    \centering
+    % \includegraphics[width=\linewidth]{figures/latency_vs_load.pdf}
+    \fbox{\parbox{0.9\linewidth}{\centering\tbd{latency vs load}}}
+    \caption{Simulated latency relative to the oracle.}
+    \label{fig:latency}
+  \end{subfigure}
+  \caption{\tbd{caption}}
+\end{figure}
+
+\section*{References}
+\renewcommand{\bibsection}{}
+\medskip
+{\small
+\bibliographystyle{plainnat}
+\bibliography{references}
+}
+
+\section*{AI Disclosure}
+\tbd{Edit to match what you actually did.} We used Claude (Anthropic) as a coding assistant to
+help implement and test the data pipeline, metrics, simulator and training code, and to help
+edit this draft. The problem, method and experimental design come from our proposal. We
+reviewed the code, ran every experiment ourselves, and checked each reported number against
+the run outputs.
+
+\end{document}

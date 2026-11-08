@@ -1,0 +1,28 @@
+# Data and run outputs (the course asks us not to submit the dataset)
+data/
+results/
+*.pt
+*.safetensors
+checkpoints/
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+.ipynb_checkpoints/
+
+# LaTeX build files
+milestone/*.aux
+milestone/*.bbl
+milestone/*.blg
+milestone/*.log
+milestone/*.out
+milestone/*.fls
+milestone/*.fdb_latexmk
+milestone/*.synctex.gz
+
+.DS_Store
+
+# Code bundle for Colab (upload to Google Drive, not to git)
+*.zip
