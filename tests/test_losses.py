@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 import torch
 
+from lenrank import dist as D
 from lenrank import losses as L
 
 
@@ -105,7 +106,7 @@ def test_weighted_upweights_large_gaps():
     assert s_w.grad[2] < s_u.grad[2] < 0
 
 
-@pytest.mark.parametrize("loss", ["pairwise", "pairwise_weighted", "listmle", "mse_log"])
+@pytest.mark.parametrize("loss", ["pairwise", "pairwise_weighted", "listmle", "mse_log", "l1"])
 def test_loss_lower_when_scores_follow_lengths(loss):
     lengths = t([5.0, 50.0, 500.0, 20.0, 200.0])
     good = torch.log1p(lengths)
@@ -120,11 +121,15 @@ def test_loss_lower_when_scores_follow_lengths(loss):
             return L.pairwise_logistic_loss(s, lengths, weighted=True)
         if loss == "listmle":
             return L.listmle_loss(s, lengths)
+        if loss == "l1":
+            return L.l1_loss(s, lengths, scale=100.0)
         return L.mse_log_loss(s, lengths, mean, std)
 
+    if loss == "l1":
+        good, bad = lengths / 100.0, (lengths / 100.0).flip(0)
     assert f(good).item() < f(bad).item()
-    if loss == "mse_log":
-        assert f(good).item() == pytest.approx(0.0, abs=1e-10)
+    if loss in ("mse_log", "l1"):
+        assert f(good).item() == pytest.approx(0.0, abs=1e-6)
 
 
 def test_group_masking_ignores_cross_group_order():
@@ -167,11 +172,14 @@ def test_gradients_flow_for_every_loss():
     n = 16
     lengths = torch.randint(1, 1000, (n,)).float()
     group = torch.randint(0, 2, (n,))
-    for name in ["mse_log", "pairwise", "pairwise_weighted", "listmle", "bucket"]:
+    for name in ["mse_log", "pairwise", "pairwise_weighted", "listmle", "bucket", "l1", "dist"]:
         if name == "bucket":
             x = torch.randn(n, 10, requires_grad=True)
             edges = L.make_bucket_edges(lengths.numpy(), 10)
             loss = L.bucket_ce_loss(x, L.assign_buckets(lengths, edges))
+        elif name == "dist":
+            x = torch.randn(n, 64, requires_grad=True)
+            loss = L.dist_nll_loss(x, lengths * 3, lengths > 800, D.make_log_bins(2048, 64))
         else:
             x = torch.randn(n, requires_grad=True)
             loss = {
@@ -179,6 +187,7 @@ def test_gradients_flow_for_every_loss():
                 "pairwise": lambda: L.pairwise_logistic_loss(x, lengths, group=group),
                 "pairwise_weighted": lambda: L.pairwise_logistic_loss(x, lengths, weighted=True, group=group),
                 "listmle": lambda: L.listmle_loss(x, lengths, group=group),
+                "l1": lambda: L.l1_loss(x, lengths, scale=300.0, cap=512),
             }[name]()
         loss.backward()
         assert torch.isfinite(loss) and torch.isfinite(x.grad).all(), name
@@ -212,6 +221,32 @@ def test_weighted_misorder_equals_extra_waiting_of_batch_schedule():
     dL = lengths[None, :] - lengths[:, None]
     misordered = (dL > 0) & (s[:, None] > s[None, :])  # i shorter but scored higher than j
     assert extra == pytest.approx((dL * misordered).sum())
+
+
+def test_l1_loss_scale_and_cap():
+    lengths = t([10.0, 200.0, 5000.0])
+    s = t([0.2, 1.0, 3.0], grad=True)
+    loss = L.l1_loss(s, lengths, scale=100.0, cap=2048)
+    # targets 0.1, 2.0, 20.48 (clipped at the cap)
+    assert loss.item() == pytest.approx((0.1 + 1.0 + 17.48) / 3, rel=1e-6)
+    loss.backward()
+    np.testing.assert_allclose(s.grad.numpy(), [1 / 3, -1 / 3, -1 / 3], rtol=1e-6)
+    no_cap = L.l1_loss(t([0.0, 0.0, 0.0]), lengths, scale=100.0)
+    assert no_cap.item() == pytest.approx((0.1 + 2.0 + 50.0) / 3, rel=1e-6)
+    half = L.l1_loss(t([0.1, 2.0, 20.0]).to(torch.float16), lengths, scale=100.0, cap=2048)
+    assert half.dtype == torch.float32
+
+
+def test_dist_nll_loss_wraps_censored_nll():
+    edges = D.make_log_bins(2048, 64)
+    logits = torch.randn(5, 64)
+    y = torch.tensor([3.0, 90.0, 2500.0, 2048.0, 700.0])
+    cens = torch.tensor([False, False, False, True, True])
+    a = L.dist_nll_loss(logits, y, cens, edges)
+    b = D.censored_nll_torch(logits, y, cens, edges)
+    assert a.item() == b.item()
+    p = torch.softmax(logits, -1).numpy()
+    assert a.item() == pytest.approx(D.censored_nll(p, y.numpy(), edges, cens.numpy()), rel=1e-5)
 
 
 # ----------------------------------------------------------------------------- ListMLE

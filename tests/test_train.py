@@ -10,6 +10,7 @@ import torch
 from scipy.stats import kendalltau
 
 from lenrank import baselines, train
+from lenrank import dist as D
 from lenrank.data.dataset import EpochBatchSampler, PadCollator, PromptDataset, format_inputs, subsample_positions
 from lenrank.testing_utils import build_tiny_encoder, make_fake_processed
 
@@ -34,13 +35,23 @@ def env(tmp_path_factory):
 
 def run_train(env, loss, run_name, *extra):
     argv = ["--data_dir", env["data"], "--encoder", env["enc"], "--loss", loss, "--run_name", run_name,
-            "--out_dir", env["out"], "--no_progress", "--bench_bs1", "20", "--log_every", "10", *extra]
+            "--out_dir", env["out"], "--no_progress", "--bench_bs1", "20", "--log_every", "10",
+            "--device", "cpu", *extra]  # CPU keeps tests deterministic on Macs with MPS and on GPU hosts
     return train.main(argv)
 
 
-def check_pred_file(path, split_df):
+def expected_columns(loss=None):
+    """Base schema; distribution and point heads append their extra columns."""
+    if loss == "dist":
+        return PRED_COLUMNS + ["prompt_hash", "censored"] + train.DIST_PRED_COLUMNS
+    if loss in train.POINT_LOSSES:
+        return PRED_COLUMNS + ["prompt_hash", "censored", "pred_len"]
+    return PRED_COLUMNS
+
+
+def check_pred_file(path, split_df, loss=None):
     pred = pd.read_parquet(path)
-    assert list(pred.columns) == PRED_COLUMNS
+    assert list(pred.columns) == expected_columns(loss)
     assert pred["score"].dtype == np.float64 and np.isfinite(pred["score"]).all()
     assert len(pred) == len(split_df)
     assert pred["conversation_id"].tolist() == split_df["conversation_id"].tolist()
@@ -58,15 +69,16 @@ def test_train_end_to_end_writes_schema(env, loss):
     run_dir = res["run_dir"]
     val_df = pd.read_parquet(f"{env['data']}/val.parquet")
     test_df = pd.read_parquet(f"{env['data']}/test.parquet")
-    check_pred_file(f"{run_dir}/val.parquet", val_df)  # full val, not the monitoring subset
-    check_pred_file(f"{run_dir}/test.parquet", test_df)
+    check_pred_file(f"{run_dir}/val.parquet", val_df, loss)  # full val, not the monitoring subset
+    pred = check_pred_file(f"{run_dir}/test.parquet", test_df, loss)
 
     log = pd.read_csv(f"{run_dir}/train_log.csv")
     assert list(log.columns) == ["step", "epoch", "loss", "lr", "elapsed_s"]
     assert log["step"].iloc[-1] == 30 and np.isfinite(log["loss"]).all()
     hist = pd.read_csv(f"{run_dir}/val_history.csv")
-    assert list(hist.columns) == ["step", "kendall_tau_b", "weighted_pairwise_acc"]
-    assert hist["step"].tolist() == [15, 30]
+    assert list(hist.columns) == train.val_history_columns(loss)
+    assert hist.columns[:3].tolist() == ["step", "kendall_tau_b", "weighted_pairwise_acc"]
+    assert hist["step"].tolist() == [15, 30] and np.isfinite(hist.iloc[:, 1:].to_numpy()).all()
 
     meta = json.load(open(f"{run_dir}/meta.json"))
     assert META_KEYS <= set(meta)
@@ -79,6 +91,16 @@ def test_train_end_to_end_writes_schema(env, loss):
         edges = meta["bucket_edges"]
         assert len(edges) >= 2 and meta["n_outputs"] == len(edges) + 1
         assert pd.read_parquet(f"{run_dir}/test.parquet")["score"].between(0, len(edges)).all()
+    if loss == "dist":
+        assert meta["n_outputs"] == 64 and meta["cap"] == 2048
+        probs = np.load(f"{run_dir}/test_probs.npy")
+        assert probs.shape == (N_TEST, 64)
+        np.testing.assert_allclose(pred["score"], D.mean_length(probs, meta["dist_edges"]), rtol=1e-5)
+    if loss == "mse_log":
+        expected = np.expm1(pred["score"] * meta["target_log1p_std"] + meta["target_log1p_mean"])
+        np.testing.assert_allclose(pred["pred_len"], expected, rtol=1e-10)
+    if loss in train.POINT_LOSSES or loss == "dist":
+        assert set(meta["test_dist_metrics"]) >= {"crps"} and meta["test_dist_metrics"]["crps"] > 0
 
 
 def test_trained_ranker_beats_random_on_heldout(env):
@@ -117,6 +139,24 @@ def test_weighted_pairwise_accuracy_matches_bruteforce():
     assert train._weighted_pairwise_accuracy(L, L) == pytest.approx(1.0)
     assert train._weighted_pairwise_accuracy(L, -L) == pytest.approx(0.0)
     assert train._weighted_pairwise_accuracy(L, np.zeros_like(L)) == pytest.approx(0.5)
+
+
+def test_head_bias_prior_initialization(env):
+    from lenrank.models.encoder import LengthRanker
+
+    y = np.array([3.0, 40.0, 40.0, 41.0, 900.0, 5000.0, 2048.0, 120.0])
+    cens = D.censored_flags(y, 2048)
+    edges = D.make_log_bins(2048, 64)
+    model = LengthRanker(env["enc"], n_outputs=64)
+    train.init_head_bias(model, "dist", y, cens, edges, 1.0, 2048)
+    prior = torch.softmax(model.head.bias.detach(), dim=0).numpy()
+    counts = np.bincount(D.bin_index(np.minimum(y, 2048), edges), minlength=64)
+    np.testing.assert_allclose(prior, (counts + 1) / (counts.sum() + 64), rtol=1e-5)
+    assert prior.argmax() == D.bin_index([40.0], edges)[0]  # 40, 40, 41 share the most frequent bin
+    assert prior[-1] == np.sort(prior)[-2]  # two censored rows -> overflow is the next most likely
+    scalar = LengthRanker(env["enc"], n_outputs=1)
+    train.init_head_bias(scalar, "l1", y, cens, None, 100.0, 2048)
+    assert scalar.head.bias.item() == pytest.approx(np.median(np.minimum(y, 2048)) / 100.0)
 
 
 def test_device_and_precision_resolution_on_cpu():

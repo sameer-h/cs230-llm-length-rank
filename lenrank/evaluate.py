@@ -11,8 +11,8 @@ rows (intersection of conversation ids for the chosen model), then reports
 
 Usage:
     python -m lenrank.evaluate --preds_dir results/preds --model vicuna-13b \
-        --runs prompt_len_lr tfidf_ridge db_mse_log db_pairwise_weighted \
-        --compare db_pairwise_weighted:db_listmle --out_dir results/eval
+        --runs db_l1 db_listmle db_dist \
+        --compare db_dist:db_l1 --out_dir results/eval
 """
 from __future__ import annotations
 
@@ -33,6 +33,8 @@ DISPLAY = {
     "random": "Random",
     "prompt_len_lr": "Prompt length (LR)",
     "tfidf_ridge": "TF-IDF ridge",
+    "db_dist": "DistilBERT, 64-bin distribution (mean)",
+    "db_l1": "DistilBERT, L1 (SSJF)",
     "db_mse_log": "DistilBERT, MSE (log len)",
     "db_bucket": "DistilBERT, 10 buckets",
     "db_listmle": "DistilBERT, ListMLE",

@@ -20,12 +20,18 @@ References
   response lengths for shortest-job-first LLM serving.
 - Jin et al., "S3: Increasing GPU Utilization during Generative Inference for Higher
   Throughput", NeurIPS 2023: response length predicted as a class over length buckets.
+- Qiu et al., "Efficient Interactive LLM Serving with Proxy Model-based Sequence Length
+  Prediction" (SSJF), 2024: L1 regression of the response length from the prompt.
+- Gneiting and Raftery, "Strictly Proper Scoring Rules, Prediction, and Estimation", JASA 2007:
+  the log score (negative log-likelihood) of the binned length head is a proper scoring rule.
 """
 from __future__ import annotations
 
 import numpy as np
 import torch
 import torch.nn.functional as F
+
+from lenrank.dist import censored_nll_torch
 
 __all__ = [
     "pair_mask",
@@ -36,6 +42,8 @@ __all__ = [
     "assign_buckets",
     "bucket_ce_loss",
     "bucket_expected_score",
+    "l1_loss",
+    "dist_nll_loss",
 ]
 
 
@@ -207,3 +215,32 @@ def bucket_expected_score(logits: torch.Tensor) -> torch.Tensor:
     p = torch.softmax(logits.to(torch.float32), dim=-1)
     k = torch.arange(p.shape[-1], device=p.device, dtype=torch.float32)
     return (p * k).sum(dim=-1)
+
+
+# --------------------------------------------------------------------------------------
+# L1 regression (SSJF, Qiu et al. 2024) and the binned distribution head
+# --------------------------------------------------------------------------------------
+
+
+def l1_loss(scores: torch.Tensor, lengths: torch.Tensor, scale: float = 1.0, cap: float | None = None) -> torch.Tensor:
+    """Mean absolute error |s - y / scale|; the prediction in tokens is s * scale.
+
+    `scale` (the training mean length) keeps the target of order one. With `cap`, targets
+    are clipped at the cap: the L1 minimizer is the conditional median, which right-censoring
+    at the cap leaves unchanged whenever the median is below the cap, and the clipped target
+    matches the CRPS evaluation range [1, cap].
+    """
+    s = _as_float_vector(scores)
+    L = _as_float_vector(lengths, s.device)
+    if cap is not None:
+        L = L.clamp(max=float(cap))
+    return (s - L / float(scale)).abs().mean()
+
+
+def dist_nll_loss(logits: torch.Tensor, lengths: torch.Tensor, censored: torch.Tensor | None, edges) -> torch.Tensor:
+    """Censored negative log-likelihood of the length-bin head (see `lenrank.dist`).
+
+    logits: (B, n_bins) with n_bins = len(edges); censored rows contribute log P(Y >= y),
+    which is log p(overflow) for responses that hit the cap.
+    """
+    return censored_nll_torch(logits, lengths, censored, edges)

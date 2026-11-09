@@ -17,17 +17,17 @@
 \usepackage{graphicx}
 \usepackage{subcaption}
 \newcommand{\pagelimit}{3}
-% Placeholder for numbers that come from the runs; must not survive into the PDF we submit.
+% Placeholder for numbers that come from the runs; none may survive into the submitted PDF.
 \newcommand{\tbd}[1]{\textcolor{red}{[#1]}}
 
-\title{Learning to Rank LLM Requests by Response Length\\with a Latency-Aligned Loss}
+\title{Learning Calibrated Response-Length Distributions\\for Fair LLM Scheduling}
 
 \author{%
   Sameer Hussain \\
-  \texttt{\tbd{sunetid}@stanford.edu} \\
+  \texttt{sameerh@stanford.edu} \\
   \And
-  Shannon \tbd{Last name} \\
-  \texttt{\tbd{sunetid}@stanford.edu} \\
+  Shannon Komguem \\
+  \texttt{skomguem@stanford.edu} \\
 }
 
 \begin{document}
@@ -35,143 +35,174 @@
 \maketitle
 
 \section{Introduction}
-LLM servers usually answer requests first-come-first-served (FCFS), so a quick question
-queued behind a 2,000-token essay waits for the whole essay. Serving the shortest request
-first removes this head-of-line blocking, but a response's length is unknown until
-generation ends. We therefore learn to \emph{rank} waiting requests by expected response
-length. The input to our method is a user prompt and the name of the answering LLM. A
-fine-tuned DistilBERT encoder~\cite{sanh2019distilbert} outputs a scalar score, and the
-scheduler serves the lowest score first.
-
-Prior predictors regress the length with a BERT proxy~\cite{qiu2024ssjf}, classify it into
-buckets~\cite{jin2023s3}, rank with ListMLE~\cite{fu2024efficient}, or ask the LLM itself to
-estimate it~\cite{zheng2023response}. Each of these objectives treats misordering replies of
-300 and 310 tokens the same as misordering 50 and 2,000 tokens, although the second mistake
-costs the queue 195 times more. Our contribution is a pairwise loss whose pair
-weights equal the latency a misordering adds, in the spirit of LambdaRank, which scales pair
-gradients by the change in a ranking metric~\cite{burges2006lambdarank}. The topic is unchanged
-since the proposal. We added a TF-IDF baseline, the SSJF related work~\cite{qiu2024ssjf}, and a
-check of how noisy the length labels are.
+LLM servers that answer requests first-come-first-served (FCFS) make short requests wait behind
+long ones. Prior work serves predicted-shortest requests first, using a length
+rank~\cite{fu2024efficient} or a point estimate~\cite{jin2023s3,qiu2024ssjf}. TIE~\cite{zheng2026tie}
+and ProD~\cite{wang2026robust} predict length distributions but need many generations per training
+prompt. A queueing fact frames our project: on a single server without preemption, ordering by
+expected length already minimizes mean waiting time~\cite{cox1961queues}, so a full distribution
+pays off mainly through preemption~\cite{aalto2009gittins,gan2026sagesched} or tail and fairness
+control. The input to our method is a prompt; a fine-tuned DistilBERT
+encoder~\cite{sanh2019distilbert} outputs a calibrated distribution over its response length. We
+contribute (1) a study of how to spend a fixed generation budget on training it, and (2) a
+preemptive scheduler that uses predicted quantiles to keep every length decile within a standard
+fairness bound~\cite{wierman2003classifying}. The plan is unchanged from our proposal. For this
+milestone we tested learning from single draws twice: on logged LMSYS replies, one per prompt, and
+on 40{,}000 Qwen generations, one per prompt, scored against 20 generations per test prompt.
 
 \section{Dataset}
-We use LMSYS-Chat-1M~\cite{zheng2024lmsys}: one million real conversations with 25 LLMs,
-public on Hugging Face under a click-through license. Each conversation names the answering
-model, so labels are free: the token count of the first reply. We keep the first user turn
-and first assistant reply of English conversations, and drop empty replies and server error
-messages such as ``NETWORK ERROR DUE TO HIGH TRAFFIC''. All lengths are counted with one fixed
-tokenizer (GPT-2~\cite{radford2019gpt2}) so labels are comparable across models. We normalize
-each prompt (Unicode NFKC, lowercase, collapsed whitespace), keep one reply per (prompt,
-model), and assign 80/10/10 train/validation/test splits by a hash of the normalized prompt,
-so every copy of a common prompt such as ``hi'' falls in one split for all models.
-\tbd{Funnel: N raw $\rightarrow$ N English first turns $\rightarrow$ N after error/empty filtering
-$\rightarrow$ N after deduplication.} This leaves \tbd{N / N / N} train/validation/test pairs.
-The six most frequent models are \tbd{list}; \tbd{model} alone has \tbd{N} training pairs and is
-our primary model. The encoder sees the prompt truncated to 512 DistilBERT tokens.
+\textbf{Prompts and logged replies.} We take English first-turn prompts from
+LMSYS-Chat-1M~\cite{zheng2024lmsys}, a public set of one million real conversations with 25 LLMs.
+We drop empty replies and server error messages, normalize each prompt (Unicode NFKC, lowercase,
+collapsed whitespace), keep one reply per (prompt, model), and split 80/10/10 by a hash of the
+normalized prompt, so a common prompt never crosses splits. Of 1{,}000{,}000 conversations,
+777{,}453 are English, 774{,}470 pass the filters and 638{,}660 remain after deduplication
+(510{,}087 / 64{,}038 / 64{,}535 train/validation/test). Vicuna-13B answers 46\% of them (236{,}643
+train, 30{,}003 test pairs), which makes it a large single-draw testbed: each prompt has exactly one
+logged reply, whose length we count in GPT-2 tokens~\cite{radford2019gpt2}. The median Vicuna-13B
+reply is 211 tokens, the 90th percentile 510 and the maximum 7{,}841, and prompt length barely
+predicts it (Spearman 0.02).
 
-Figure~\ref{fig:lengths} shows the reply-length distributions. \tbd{Describe: heavy right
-tail, medians, and any spike at a generation cap (share of replies at the cap per model).
-A cap censors labels: capped replies tie at the top.}
+\textbf{Generations from the scheduled model.} Labels for the main study come from
+Qwen2.5-1.5B-Instruct~\cite{qwen2024qwen25} answering these prompts in vLLM~\cite{kwon2023vllm}
+in fp16 with the model's shipped sampling settings (temperature 0.7, top-$p$ 0.8, top-$k$ 20,
+repetition penalty 1.1) and a 2{,}048-token cap; capped responses are flagged as censored. The
+training budget of 40{,}000 generations is nested: 40{,}000 prompts $\times$ 1 response, the first
+10{,}000 of them $\times$ 4, and the first 2{,}000 $\times$ 20. The test set is 1{,}000 held-out prompts
+$\times$ 20, for 122{,}000 generations in total. The 20{,}000 test generations are done: on one T4,
+vLLM produced 5.1 generations (1{,}600 output tokens) per second, so the full budget costs about
+6.7 GPU-hours. Test replies have a median length of 215 Qwen tokens and a 90th percentile of 699,
+and 1.3\% hit the cap.
 
-\textbf{How noisy are the labels?} Resampling a prompt changes its reply length, which limits
-any predictor. Before deduplication, \tbd{N} (prompt, model) groups have two or more replies.
-Using one reply's length to rank the other gives Kendall $\tau_b=\tbd{x}$ and a length-weighted
-pairwise accuracy of \tbd{x}, a rough ceiling for any prompt-only predictor. These repeated
-prompts are short and generic (median \tbd{N} tokens), so the ceiling is approximate.
-\tbd{Cross-model check: Spearman correlation of reply lengths for the same prompt across model
-pairs ranges from x to y, so lengths are partly model specific.}
+\textbf{How much of the length is predictable?} Resampling a prompt changes its reply length, which
+caps any prompt-only predictor. In the LMSYS logs, 25{,}756 Vicuna-13B prompts were answered two or
+more times; ranking one reply's length by another's gives Kendall $\tau_b=0.668$ (95\% bootstrap CI
+0.663 to 0.673). On the Qwen test set, 84\% of the variance of log length lies between prompts
+(ICC 0.84), so the prompt carries most of the signal, yet for the median prompt the 90th-percentile
+reply is 2.0 times as long as the 10th-percentile reply. Two draws of the same prompt agree at
+$\tau_b=0.697$ (0.670 to 0.722), and the mean of the other 19 draws ranks a held-out draw at
+$\tau_b=0.750$ (0.728 to 0.772), which approximates the best a prompt-only predictor can score
+against single draws.
 
 \section{Approach}
-\textbf{Scheduling objective.} If $n$ waiting requests with lengths $L_1,\dots,L_n$ are served
-one at a time, the total completion time is $\sum_i L_i + \sum_{i<j} L_{\text{first}(i,j)}$,
-where $\text{first}(i,j)$ is whichever of the pair is served first. Shortest-first therefore
-minimizes total waiting~\cite{conway1967scheduling}, and any other order adds exactly
-$\sum |L_i - L_j|$ over the pairs it misorders. The cost of a ranking error grows with the
-length gap, which Kendall's $\tau$, ListMLE~\cite{xia2008listmle} and bucket
-classification~\cite{jin2023s3} all ignore.
-
-\textbf{Loss.} A DistilBERT encoder (\texttt{distilbert-base-uncased}) with mean pooling,
-dropout 0.1 and a linear head maps prompt $x_i$ to a score $s_i$. Over all pairs in a batch
-that share an answering model and have $L_i<L_j$, we minimize
+\textbf{Model and loss.} A DistilBERT encoder (\texttt{distilbert-base-uncased}, mean pooling)
+feeds a linear head giving probabilities $p_\theta(b \mid x)$ over 64 length bins: 63 log-spaced
+bins over $[1, y_{\max})$ and one overflow bin for $Y \ge y_{\max} = 2{,}048$. We train on all
+responses $y_{ij}$ to prompts $x_i$ with the censored negative log-likelihood
 \begin{equation}
-\mathcal{L}(\theta) = \sum_{(i,j):\,L_i<L_j} w_{ij}\,\log\!\left(1+e^{s_i - s_j}\right),
-\qquad
-w_{ij} = \frac{L_j - L_i}{\sum_{(k,l):\,L_k<L_l} (L_l - L_k)} .
+\mathcal{L}(\theta) = -\sum_{i,j}\Big[(1-c_{ij})\log p_\theta\big(b(y_{ij})\mid x_i\big)
+  + c_{ij}\log P_\theta\big(Y \ge y_{\max}\mid x_i\big)\Big],
 \label{eq:loss}
 \end{equation}
-Setting $w_{ij}$ to a constant recovers the RankNet pairwise loss~\cite{burges2005ranknet},
-which isolates the effect of the weighting.
+where $c_{ij}=1$ marks a capped response. The log likelihood is a proper scoring
+rule~\cite{gneiting2007scoring}, so its expected value is minimized by the true conditional
+distribution even when each prompt contributes a single draw. Quantiles interpolate linearly in
+$\log y$ within a bin; the mean uses each bin's geometric midpoint.
 
-\textbf{Baselines.} All learned methods share the encoder, head and training schedule and
-differ only in the loss: MSE on standardized $\log(1+L)$ (the regression variant of
-SSJF~\cite{qiu2024ssjf}), 10-bucket classification scored by the expected bucket
-index~\cite{jin2023s3}, ListMLE~\cite{fu2024efficient}, and unweighted pairwise. Cheaper
-baselines are random order (equivalent to FCFS in expectation), linear regression of
-$\log(1+L)$ on prompt length, and TF-IDF word $n$-grams with ridge
-regression~\cite{pedregosa2011sklearn}. The oracle ranks by true length.
+\textbf{Baselines.} All share the encoder and training schedule: L1 regression on length (the
+point predictor of SSJF~\cite{qiu2024ssjf}), MSE on $\log(1+y)$, and ListMLE
+ranking~\cite{xia2008listmle,fu2024efficient}. TIE's regression onto per-prompt log-t
+parameters~\cite{zheng2026tie} needs the 20-response training arm and comes next.
 
-\textbf{Training.} AdamW~\cite{loshchilov2019adamw} with learning rate $3\times10^{-5}$, weight
-decay 0.01, batch size 32, 6\% linear warmup then linear decay, one epoch over \tbd{100k}
-training prompts of the primary model, mixed precision on one NVIDIA T4 (Google Colab). We use
+\textbf{Metrics.} Continuous ranked probability score (CRPS) on $[1, y_{\max}]$, in tokens; for a
+point prediction it reduces to absolute error, so distributional and point methods share one scale.
+We also report 90\% central-interval coverage and Kendall $\tau_b$ of the predicted mean.
+
+\textbf{Training.} AdamW~\cite{loshchilov2019adamw}, learning rate $3\times10^{-5}$, weight decay
+0.01, batch 32, 6\% warmup then linear decay, one epoch over 100{,}000 sampled Vicuna-13B training
+prompts (or the 40{,}000 prompts of the Qwen 1x arm), prompts truncated to 512 tokens, fp16 on one
+NVIDIA T4 (Google Colab). We use
 PyTorch~\cite{paszke2019pytorch} and Hugging Face Transformers~\cite{wolf2020transformers}; the
-losses, training loop, metrics and simulator are our own.
+losses, metrics, generation pipeline and simulator are our own.
 
-\textbf{Evaluation.} The primary metric is mean and p90 latency (arrival to completion) in a
-discrete-event simulator of one non-preemptive server. Requests are drawn from the test set,
-arrive as a Poisson process at load $\rho$, and take service time proportional to their true
-length. For each load we run 20 seeds of 20{,}000 requests and give every policy the same
-requests and arrival times. We validated the simulator against queueing theory: FCFS matches the
-Pollaczek--Khinchine mean wait~\cite{kleinrock1975queueing} within 0.6\%, and shortest-first
-with true lengths matches the non-preemptive SJF formula~\cite{conway1967scheduling} within
-0.3\%. Secondary metrics are Kendall $\tau_b$ and length-weighted pairwise accuracy (the
-weighted fraction of correctly ordered pairs; one minus it, doubled, is the batch regret
-relative to random order). Comparisons use a paired bootstrap over seeds.
+\textbf{Scheduling simulator.} We built a discrete-event simulator of one non-preemptive server with
+Poisson arrivals and service time proportional to length, and validated it against queueing
+theory: FCFS matches the Pollaczek-Khinchine mean wait~\cite{kleinrock1975queueing} within 0.6\%
+and shortest-first with true lengths matches the non-preemptive SJF
+formula~\cite{conway1967scheduling} within 0.3\%. It is the base for the continuous-batching,
+preemptive simulator below.
 
-\textbf{Remaining work.} In order: (1) tune the weighted loss (learning rate, batch size,
-since it sets how many pairs each step sees, and a log-gap weight variant) with three seeds per
-setting; (2) train on the full training set for the top four models, both one predictor per
-model and one predictor conditioned on the model name, and fill the train-model $\times$
-test-model transfer matrix including held-out models; (3) extend the simulator to $k$
-concurrent slots as a proxy for continuous batching and check that the ranking of methods
-holds; (4) error analysis of the most costly misordered pairs.
+\textbf{Remaining work.} In order: (1) generate the 4- and 20-response arms and run the budget
+study (three seeds per arm), with TIE as the 20-response baseline; (2) extend the
+simulator to continuous batching, draw true lengths from each test prompt's 20 responses, and
+charge recompute time on preemption; (3) implement the Gittins-index
+scheduler~\cite{aalto2009gittins} and the fairness deadline of $S/(1-\rho)$ times the predicted
+90th-percentile service time, and sweep $S$ at loads from 50\% to 95\%; (4) report mean and p90
+latency and expected slowdown per length decile against the $1/(1-\rho)$
+line~\cite{wierman2003classifying}.
 
 \section{Partial Results}
-\tbd{Table~\ref{tab:results} and Figure~\ref{fig:latency}: describe what ran, numbers, and
-whether the weighted loss beats ListMLE at $\rho=0.9$ with the bootstrap interval. Note any
-surprise and the planned change.}
+\textbf{Learning from single draws: logs.} Table~\ref{tab:results}a reports held-out results on the
+30{,}003 logged Vicuna-13B test replies, one per prompt. The distribution head, trained on single
+draws, is well calibrated: its 90\% intervals contain 91.7\% of true lengths and its 50\% intervals
+51.0\%, and its coverage stays within 2.1 points of nominal from 10\% to 90\%
+(Figure~\ref{fig:calibration}). Its CRPS is 29\% below the best point predictor. Part of that gap is
+structural, since a point forecast cannot express uncertainty, but the head's median has a mean
+absolute error of 82.3 tokens, the same as L1 regression (82.9), so calibration costs no point
+accuracy. Every method ranks equally well ($\tau_b$ 0.622 to 0.625), about 93\% of the 0.668
+agreement between two logged replies to the same prompt. Training takes 18.6 minutes for 100{,}000
+prompts on a T4, and scoring one prompt takes 5.7 ms.
+
+\textbf{Learning from single draws: Qwen.} Figure~\ref{fig:qwen} shows the 20{,}000 Qwen test
+lengths: heavy-tailed, lumpy, with a cluster of very short replies and a spike at the cap. These labels
+are a harder test than the logs: 1.3\% are censored (0.01\% of logged replies reach the cap), and 20
+draws per prompt let us score each predicted distribution against the prompt's own spread. Trained on
+the 1x arm, one answer for each of 40{,}000 prompts, the head still calibrates
+(Table~\ref{tab:results}b): 92.9\% of the 20{,}000 test answers fall inside its 90\% intervals and
+53.7\% inside its 50\% intervals, erring on the wide side by at most 4.3 points. CRPS is 26\% below
+L1 regression, the median's absolute error is within 1.1\% of L1's (131.0 vs.\ 129.6 tokens), and
+the predicted mean matches the observed mean (315 vs.\ 316 tokens). Ranking has the most room left.
+Every method ranks prompts by their mean answer length at $\tau_b$ 0.62 to 0.63, yet that 20-answer
+mean is nearly noise-free (its sampling variance is about 1\% of the between-prompt variance of log
+length), so most of the gap to a perfect ranking is model error, not label noise. Each number comes
+from one run; the budget study uses three seeds per arm.
 
 \begin{table}[h]
   \centering
   \small
   \begin{tabular}{lcccc}
     \toprule
-    Method & Kendall $\tau_b$ & Weighted pair acc. & Mean lat./oracle & p90 lat./oracle \\
+    Method & CRPS (tokens) $\downarrow$ & 90\% cov. & 50\% cov. & Kendall $\tau_b$ $\uparrow$ \\
     \midrule
-    % rows generated by lenrank.evaluate (results/eval/table_rows.tex)
-    \tbd{rows} & & & & \\
+    \multicolumn{5}{l}{\emph{(a) Vicuna-13B logs: 30{,}003 test prompts, one reply each}} \\
+    64-bin censored NLL (ours) & \textbf{58.9} $\pm$ 0.4 & 91.7\% & 51.0\% & 0.622 / 0.625 \\
+    L1 regression~\cite{qiu2024ssjf} & 82.9 $\pm$ 0.5 & -- & -- & 0.622 \\
+    MSE on $\log(1+y)$ & 85.0 $\pm$ 0.5 & -- & -- & 0.624 \\
+    ListMLE~\cite{fu2024efficient} & -- & -- & -- & 0.623 \\
+    Two logged replies to one prompt & -- & -- & -- & 0.668 \\
+    \midrule
+    \multicolumn{5}{l}{\emph{(b) Qwen2.5-1.5B, 1x arm: 1{,}000 test prompts, 20 answers each}} \\
+    64-bin censored NLL (ours) & \textbf{96.0} $\pm$ 3.4 & 92.9\% & 53.7\% & 0.619 / 0.628 \\
+    L1 regression~\cite{qiu2024ssjf} & 129.6 $\pm$ 4.3 & -- & -- & 0.629 \\
     \bottomrule
   \end{tabular}
-  \caption{Held-out test results for \tbd{model}. Latency columns are from the simulator at
-  load $\rho=0.9$, as ratios to the oracle (lower is better).}
+  \caption{Held-out results, one run each. CRPS is in GPT-2 tokens for (a) and Qwen tokens for (b),
+  with one standard error clustered by prompt. For our head, $\tau_b$ ranks by the predicted mean /
+  median; in (b) it is computed against each prompt's mean answer length. ListMLE outputs only a
+  ranking. The last row of (a) is the resampling ceiling from 25{,}756 prompts answered twice.}
   \label{tab:results}
 \end{table}
 
 \begin{figure}[h]
   \centering
-  \begin{subfigure}{0.40\linewidth}
+  \begin{subfigure}[b]{0.48\linewidth}
     \centering
-    % \includegraphics[width=\linewidth]{figures/length_hist.pdf}
-    \fbox{\parbox{0.9\linewidth}{\centering\tbd{length histogram}}}
-    \caption{Reply lengths (GPT-2 tokens).}
-    \label{fig:lengths}
+    \includegraphics[width=\linewidth]{figures/calibration.pdf}
+    \caption{Calibration error of the distribution head.}
+    \label{fig:calibration}
   \end{subfigure}\hfill
-  \begin{subfigure}{0.58\linewidth}
+  \begin{subfigure}[b]{0.48\linewidth}
     \centering
-    % \includegraphics[width=\linewidth]{figures/latency_vs_load.pdf}
-    \fbox{\parbox{0.9\linewidth}{\centering\tbd{latency vs load}}}
-    \caption{Simulated latency relative to the oracle.}
-    \label{fig:latency}
+    \IfFileExists{figures/qwen_lengths.pdf}{%
+      \includegraphics[width=\linewidth]{figures/qwen_lengths.pdf}}{%
+      \fbox{\parbox{0.9\linewidth}{\centering\tbd{figures/qwen\_lengths.pdf}}}}
+    \caption{Qwen2.5-1.5B reply lengths, test prompts.}
+    \label{fig:qwen}
   \end{subfigure}
-  \caption{\tbd{caption}}
+  \caption{(a) Share of true lengths inside the predicted central interval minus its nominal level,
+  in percentage points; zero is perfect calibration and positive means the intervals are too wide.
+  (b) 20{,}000 replies to 1{,}000 test prompts on a log axis; dashed line: median (215 tokens),
+  dotted line: the 2{,}048-token cap.}
 \end{figure}
 
 \section*{References}
@@ -184,9 +215,9 @@ surprise and the planned change.}
 
 \section*{AI Disclosure}
 \tbd{Edit to match what you actually did.} We used Claude (Anthropic) as a coding assistant to
-help implement and test the data pipeline, metrics, simulator and training code, and to help
-edit this draft. The problem, method and experimental design come from our proposal. We
-reviewed the code, ran every experiment ourselves, and checked each reported number against
-the run outputs.
+help implement and test the data pipeline, generation pipeline, losses, metrics, simulator and
+training code, and to help edit this draft. The problem, method and experimental design come from
+our proposal. We reviewed the code, ran every experiment ourselves, and checked each reported
+number against the run outputs.
 
 \end{document}

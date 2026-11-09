@@ -1,6 +1,7 @@
-# Data and run outputs (the course asks us not to submit the dataset)
-data/
-results/
+# Data and run outputs (the course asks us not to submit the dataset). Anchored to the repo
+# root so the lenrank/data package is still tracked.
+/data/
+/results/
 *.pt
 *.safetensors
 checkpoints/
@@ -26,3 +27,6 @@ milestone/*.synctex.gz
 
 # Code bundle for Colab (upload to Google Drive, not to git)
 *.zip
+
+# Files set aside for deletion
+_to_delete/

@@ -5,7 +5,7 @@ prompt; higher score = longer predicted response; the scheduler serves the lowes
 
 Example:
     python -m lenrank.train --data_dir data/processed --models vicuna-13b \
-        --loss pairwise_weighted --run_name vicuna13b_pw --out_dir results/preds
+        --loss dist --run_name db_dist --out_dir results/preds
 
 Outputs in <out_dir>/<run_name>/:
     val.parquet, test.parquet   predictions on the FULL val and test splits of the selected
@@ -14,6 +14,16 @@ Outputs in <out_dir>/<run_name>/:
     train_log.csv               step, epoch, loss, lr, elapsed_s
     val_history.csv             step, kendall_tau_b, weighted_pairwise_acc (monitoring subset)
     model.pt                    only with --save_model
+
+Distribution head (--loss dist): the head outputs probabilities over --n_bins length bins
+(log-spaced finite bins over [1, --cap) plus an overflow bin, see lenrank.dist) trained with
+a censored negative log-likelihood. Its prediction files add prompt_hash, censored and
+pred_mean, pred_median, pred_q05, pred_q10, pred_q90, pred_q95 (tokens), with
+score = pred_mean, and <split>_probs.npy holds the float32 [N, n_bins] probabilities in
+the same row order. val_history.csv adds val_nll and val_crps.
+Point regressors (--loss l1, SSJF-style L1 on length / train mean; --loss mse_log) add
+prompt_hash, censored and pred_len (tokens); l1 runs also log val_crps. A `censored`
+column in the data is used when present; otherwise rows with resp_len >= --cap are censored.
 
 Precision: bf16 autocast on CUDA GPUs that support it, fp16 autocast + GradScaler on older
 CUDA GPUs (e.g. T4), fp32 on Apple MPS and CPU. Optimization follows standard BERT
@@ -48,15 +58,24 @@ from scipy.stats import kendalltau
 from torch.utils.data import DataLoader
 from tqdm.auto import tqdm
 
+from lenrank import dist as distmod
 from lenrank import losses as lossmod
 from lenrank.data.dataset import EpochBatchSampler, PadCollator, PromptDataset, load_split, subsample_positions
 from lenrank.models.encoder import LengthRanker
 
-LOSSES = ("mse_log", "pairwise", "pairwise_weighted", "listmle", "bucket")
+LOSSES = ("mse_log", "pairwise", "pairwise_weighted", "listmle", "bucket", "l1", "dist")
 RANKING_LOSSES = ("pairwise", "pairwise_weighted", "listmle")
+POINT_LOSSES = ("mse_log", "l1")  # prediction files carry pred_len (tokens)
 PRED_COLUMNS = ["conversation_id", "model", "prompt_len", "resp_len", "score"]
 TRAIN_LOG_COLUMNS = ["step", "epoch", "loss", "lr", "elapsed_s"]
 VAL_HISTORY_COLUMNS = ["step", "kendall_tau_b", "weighted_pairwise_acc"]
+DIST_PRED_COLUMNS = ["pred_mean", *distmod.DEFAULT_QUANTILES]
+
+
+def val_history_columns(loss: str) -> list[str]:
+    """Monitoring columns: ranking metrics, plus NLL / CRPS for the distribution and L1 heads."""
+    extra = {"dist": ["val_nll", "val_crps"], "l1": ["val_crps"]}.get(loss, [])
+    return VAL_HISTORY_COLUMNS + extra
 
 
 # --------------------------------------------------------------------------------------
@@ -173,7 +192,9 @@ def resolve_amp_dtype(device: torch.device, precision: str = "auto") -> torch.dt
         return torch.bfloat16
     if precision == "fp16":
         return torch.float16
-    return torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+    # Native bf16 needs compute capability >= 8.0 (Ampere). torch.cuda.is_bf16_supported() also
+    # reports True for emulated bf16 on older GPUs such as the T4, which runs several times slower.
+    return torch.bfloat16 if torch.cuda.get_device_capability()[0] >= 8 else torch.float16
 
 
 def autocast_ctx(device: torch.device, amp_dtype: torch.dtype | None):
@@ -209,12 +230,29 @@ def set_seed(seed: int) -> None:
 
 
 def make_loss_fn(
-    loss: str, target_mean: float, target_std: float, bucket_edges: np.ndarray | None
+    loss: str,
+    target_mean: float,
+    target_std: float,
+    bucket_edges: np.ndarray | None,
+    dist_edges: np.ndarray | None = None,
+    censored: np.ndarray | None = None,
+    l1_scale: float = 1.0,
+    cap: float | None = None,
 ) -> Callable[[torch.Tensor, dict], torch.Tensor]:
-    """Return f(model_output, batch) -> scalar loss. Pairs stay within `batch['group']`."""
+    """Return f(model_output, batch) -> scalar loss. Pairs stay within `batch['group']`.
+
+    `censored` is a boolean array over the training rows, looked up with `batch['index']`.
+    """
+    cens_t = None if censored is None else torch.from_numpy(np.asarray(censored, dtype=bool))
 
     def fn(out: torch.Tensor, batch: dict) -> torch.Tensor:
+        if loss == "dist":
+            # Lengths and flags stay on the CPU: bins are assigned in float64 on the host.
+            c = None if cens_t is None else cens_t[batch["index"]]
+            return lossmod.dist_nll_loss(out, batch["resp_len"], c, dist_edges)
         lengths = batch["resp_len"].to(out.device)
+        if loss == "l1":
+            return lossmod.l1_loss(out, lengths, l1_scale, cap)
         group = batch["group"].to(out.device)
         if loss == "mse_log":
             return lossmod.mse_log_loss(out, lengths, target_mean, target_std)
@@ -231,6 +269,37 @@ def make_loss_fn(
         raise ValueError(f"unknown loss {loss!r}")
 
     return fn
+
+
+@torch.no_grad()
+def init_head_bias(
+    model: LengthRanker,
+    loss: str,
+    train_lengths: np.ndarray,
+    censored: np.ndarray,
+    dist_edges: np.ndarray | None,
+    l1_scale: float,
+    cap: float,
+) -> None:
+    """Start the output layer at the training prior instead of at zero.
+
+    dist: bias = log of the (add-one smoothed) training bin frequencies, so the first step
+    predicts the marginal length distribution rather than a uniform one over 64 bins.
+    l1: bias = median training length / scale, the best constant under L1; a zero start
+    would sit about one target unit away and L1 gradients have constant size, so a small
+    fine-tuning learning rate would need many steps just to reach it. This follows the
+    prior-probability initialization of Lin et al., "Focal Loss for Dense Object Detection",
+    ICCV 2017 (Section 4.1).
+    """
+    bias = model.head.bias
+    y = np.asarray(train_lengths, dtype=np.float64)
+    if loss == "dist":
+        b = distmod.bin_index(np.where(censored, np.minimum(y, cap), y), dist_edges)
+        counts = np.bincount(b, minlength=len(dist_edges)).astype(np.float64)
+        logp = np.log((counts + 1.0) / (counts.sum() + len(dist_edges)))
+        bias.copy_(torch.as_tensor(logp - logp.mean(), dtype=bias.dtype, device=bias.device))
+    elif loss == "l1":
+        bias.fill_(float(np.median(np.minimum(y, cap))) / l1_scale)
 
 
 def make_optimizer(model: torch.nn.Module, lr: float, weight_decay: float) -> torch.optim.Optimizer:
@@ -267,12 +336,16 @@ def predict(
     batch_size: int,
     desc: str = "predict",
     progress: bool = True,
+    postprocess: Callable[[torch.Tensor], torch.Tensor] | None = None,
+    out_dim: int | None = None,
 ) -> tuple[np.ndarray, float]:
     """Scores for every item of `ds` (float64, aligned with ds order) and examples/s.
 
     Items are processed longest-first so that each batch holds prompts of similar length,
     which minimizes padding; scores are scattered back to the original order. For the
-    bucket head the score is the expected bucket index.
+    bucket head the score is the expected bucket index. `postprocess` maps the float32 head
+    output to what is returned (e.g. softmax probabilities [N, out_dim] for the
+    distribution head).
     """
     was_training = model.training
     model.eval()
@@ -286,11 +359,15 @@ def predict(
         with autocast_ctx(device, amp_dtype):
             out = model(batch["input_ids"].to(device), batch["attention_mask"].to(device))
         out = out.float()
-        outs.append(lossmod.bucket_expected_score(out) if out.ndim == 2 else out)
-    flat = torch.cat(outs).cpu().numpy().astype(np.float64) if outs else np.zeros(0)
+        if postprocess is not None:
+            outs.append(postprocess(out))
+        else:
+            outs.append(lossmod.bucket_expected_score(out) if out.ndim == 2 else out)
+    tail = () if out_dim is None else (out_dim,)
+    flat = torch.cat(outs).cpu().numpy().astype(np.float64) if outs else np.zeros((0, *tail))
     synchronize(device)
     elapsed = time.perf_counter() - t0
-    scores = np.empty(len(ds), dtype=np.float64)
+    scores = np.empty((len(ds), *flat.shape[1:]), dtype=np.float64)
     scores[order] = flat
     model.train(was_training)
     return scores, (len(ds) / elapsed if elapsed > 0 else float("nan"))
@@ -333,9 +410,12 @@ def bench_single_request(
     }
 
 
-def write_predictions(df: pd.DataFrame, scores: np.ndarray, path: Path) -> None:
+def write_predictions(df: pd.DataFrame, scores: np.ndarray, path: Path, extra: dict | None = None) -> None:
+    """Prediction file: the base schema, then any `extra` columns in the given order."""
     out = df[PRED_COLUMNS[:-1]].copy()
     out["score"] = np.asarray(scores, dtype=np.float64)
+    for name, col in (extra or {}).items():
+        out[name] = col
     out.to_parquet(path, index=False)
 
 
@@ -369,6 +449,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
                    help="single-model batches; auto = on for ranking losses with more than one model")
     p.add_argument("--n_buckets", type=int, default=10)
     p.add_argument("--bucket_mode", default="quantile", choices=["quantile", "uniform"])
+    p.add_argument("--n_bins", type=int, default=64,
+                   help="dist: number of length bins, including the overflow bin [cap, inf)")
+    p.add_argument("--cap", type=float, default=2048,
+                   help="generation cap: lengths >= cap are censored (dist NLL, l1 target clipping, CRPS range)")
+    p.add_argument("--head_bias_init", default="prior", choices=["prior", "zero"],
+                   help="dist / l1: start the head bias at the training prior (log bin frequencies / median)")
     p.add_argument("--run_name", default=None)
     p.add_argument("--out_dir", default="results/preds", help="any writable path (e.g. a mounted Drive folder)")
     p.add_argument("--seed", type=int, default=0, help="init, batch order and dropout")
@@ -417,6 +503,15 @@ def main(argv: Sequence[str] | None = None) -> dict:
     df_test = load_split(args.data_dir, "test", models)
     mon_pos = subsample_positions(df_val["model"], args.max_eval, args.data_seed)
 
+    # Censoring: an explicit `censored` column (generated data) when present, else resp_len >= cap.
+    cap = float(args.cap)
+
+    def censored_of(df: pd.DataFrame) -> np.ndarray:
+        col = df["censored"].to_numpy() if "censored" in df.columns else None
+        return distmod.censored_flags(df["resp_len"].to_numpy(), cap, col)
+
+    cens_train, cens_val, cens_test = censored_of(df_train), censored_of(df_val), censored_of(df_test)
+
     run_name = args.run_name or f"{args.loss}_{'+'.join(models)}_s{args.seed}"
     run_dir = Path(args.out_dir).expanduser() / run_name
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -444,6 +539,16 @@ def main(argv: Sequence[str] | None = None) -> dict:
     if args.loss == "bucket":
         bucket_edges = lossmod.make_bucket_edges(train_L, args.n_buckets, args.bucket_mode)
         n_outputs = len(bucket_edges) + 1
+    dist_edges = None
+    l1_scale = 1.0
+    if args.loss == "dist":
+        dist_edges = distmod.make_log_bins(cap, args.n_bins)
+        n_outputs = len(dist_edges)
+    if args.loss == "l1":
+        l1_scale = float(np.minimum(train_L, cap).mean())
+    postprocess = (lambda o: torch.softmax(o, dim=-1)) if args.loss == "dist" else None
+    out_dim = n_outputs if args.loss == "dist" else None
+    hist_cols = val_history_columns(args.loss)
 
     batch_by_model = args.batch_by_model == "on" or (
         args.batch_by_model == "auto" and args.loss in RANKING_LOSSES and len(models) > 1
@@ -470,11 +575,15 @@ def main(argv: Sequence[str] | None = None) -> dict:
 
     # ---- model ----------------------------------------------------------------------------
     model = LengthRanker(args.encoder, n_outputs=n_outputs, pooling=args.pooling, dropout=args.dropout).to(device)
+    bias_init = args.head_bias_init == "prior" and args.loss in ("dist", "l1")
+    if bias_init:
+        init_head_bias(model, args.loss, train_L, cens_train, dist_edges, l1_scale, cap)
     n_params = sum(p.numel() for p in model.parameters())
     optimizer = make_optimizer(model, args.lr, args.weight_decay)
     scheduler = linear_warmup_decay(optimizer, warmup_steps, total_steps)
     scaler = torch.amp.GradScaler("cuda", enabled=amp_dtype == torch.float16)
-    loss_fn = make_loss_fn(args.loss, target_mean, target_std, bucket_edges)
+    loss_fn = make_loss_fn(args.loss, target_mean, target_std, bucket_edges,
+                           dist_edges=dist_edges, censored=cens_train, l1_scale=l1_scale, cap=cap)
     precision_name = {None: "fp32", torch.bfloat16: "bf16", torch.float16: "fp16+GradScaler"}[amp_dtype]
 
     counts = df_train["model"].value_counts()
@@ -486,6 +595,11 @@ def main(argv: Sequence[str] | None = None) -> dict:
           f"truncated {(train_ds.n_tokens >= args.max_len).mean():.1%}")
     print(f"[train] batch={args.batch_size} batch_by_model={batch_by_model} steps/epoch={steps_per_epoch} "
           f"total_steps={total_steps} warmup={warmup_steps} lr={args.lr}")
+    if args.loss in ("dist", "l1"):
+        src = "censored column" if "censored" in df_train.columns else f"resp_len >= {cap:g}"
+        print(f"[train] cap={cap:g} censored ({src}): train {cens_train.mean():.2%}, val {cens_val.mean():.2%}, "
+              f"test {cens_test.mean():.2%}" + (f"; bins={n_outputs}" if args.loss == "dist" else f"; l1_scale={l1_scale:.1f}")
+              + f"; head bias init={'prior' if bias_init else 'zero'}")
 
     # ---- train ----------------------------------------------------------------------------
     train_log: list[dict] = []
@@ -496,13 +610,47 @@ def main(argv: Sequence[str] | None = None) -> dict:
     non_blocking = device.type == "cuda"
     warnings.filterwarnings("ignore", message="Detected call of `lr_scheduler.step\\(\\)` before")
 
+    def point_len(out: np.ndarray) -> np.ndarray:
+        """Point prediction in tokens for the regression heads."""
+        if args.loss == "l1":
+            return out * l1_scale
+        return np.expm1(out * target_std + target_mean)  # mse_log: invert the standardized log1p target
+
+    def to_scores(out: np.ndarray) -> np.ndarray:
+        return distmod.mean_length(out, dist_edges) if args.loss == "dist" else out
+
+    def prob_metrics(out: np.ndarray, y: np.ndarray, cens: np.ndarray, full: bool = False) -> dict:
+        """NLL / CRPS (and coverage when `full`) where the head defines them."""
+        if args.loss == "dist":
+            m = {"nll": distmod.censored_nll(out, y, dist_edges, cens), "crps": distmod.crps(out, y, dist_edges, cap, cens)}
+            if full:
+                cov = distmod.coverage(out, y, dist_edges, cap, cens, level=[0.5, 0.9])
+                m.update(coverage_50=float(cov[0]), coverage_90=float(cov[1]))
+            return m
+        if args.loss in POINT_LOSSES and (full or args.loss == "l1"):
+            return {"crps": distmod.crps(point_len(out), y, None, cap, cens)}
+        return {}
+
+    def record_val(at_step: int, out: np.ndarray, pbar=None, verbose: bool = True) -> None:
+        y_mon = mon_ds.resp_len.astype(np.float64)
+        met = _within_model_metrics(y_mon, to_scores(out), mon_ds.group)
+        row = {"step": at_step, "kendall_tau_b": met["kendall_tau_b"], "weighted_pairwise_acc": met["weighted_pairwise_acc"]}
+        pm = prob_metrics(out, y_mon, cens_val[mon_pos])
+        if "val_nll" in hist_cols:
+            row["val_nll"] = pm["nll"]
+        if "val_crps" in hist_cols:
+            row["val_crps"] = pm["crps"]
+        val_history.append(row)
+        pd.DataFrame(val_history, columns=hist_cols).to_csv(run_dir / "val_history.csv", index=False)
+        if verbose:
+            msg = f"[val] step {at_step}: tau_b={met['kendall_tau_b']:.4f} wacc={met['weighted_pairwise_acc']:.4f}"
+            msg += "".join(f" {k}={pm[k]:.4f}" for k in ("nll", "crps") if k in pm)
+            (pbar.write if pbar is not None else print)(msg)
+
     def run_eval(at_step: int, pbar=None) -> None:
-        scores, _ = predict(model, mon_ds, collator, device, amp_dtype, eval_bs, desc="val", progress=progress)
-        met = _within_model_metrics(mon_ds.resp_len, scores, mon_ds.group)
-        val_history.append({"step": at_step, "kendall_tau_b": met["kendall_tau_b"], "weighted_pairwise_acc": met["weighted_pairwise_acc"]})
-        pd.DataFrame(val_history, columns=VAL_HISTORY_COLUMNS).to_csv(run_dir / "val_history.csv", index=False)
-        msg = f"[val] step {at_step}: tau_b={met['kendall_tau_b']:.4f} wacc={met['weighted_pairwise_acc']:.4f}"
-        (pbar.write if pbar is not None else print)(msg)
+        out, _ = predict(model, mon_ds, collator, device, amp_dtype, eval_bs, desc="val", progress=progress,
+                         postprocess=postprocess, out_dim=out_dim)
+        record_val(at_step, out, pbar)
         empty_cache(device)
 
     model.train()
@@ -568,24 +716,51 @@ def main(argv: Sequence[str] | None = None) -> dict:
 
     # ---- final predictions (end-of-training checkpoint, no test-set selection) -------------
     empty_cache(device)
-    val_scores, _ = predict(model, val_ds, collator, device, amp_dtype, eval_bs, desc="val", progress=progress)
-    test_scores, infer_ex_s = predict(model, test_ds, collator, device, amp_dtype, eval_bs, desc="test", progress=progress)
-    mon_met = _within_model_metrics(mon_ds.resp_len, val_scores[mon_pos], mon_ds.group)
-    val_history.append({"step": step, "kendall_tau_b": mon_met["kendall_tau_b"], "weighted_pairwise_acc": mon_met["weighted_pairwise_acc"]})
-    pd.DataFrame(val_history, columns=VAL_HISTORY_COLUMNS).to_csv(run_dir / "val_history.csv", index=False)
-    write_predictions(df_val, val_scores, run_dir / "val.parquet")
-    write_predictions(df_test, test_scores, run_dir / "test.parquet")
+    pred_kw = dict(postprocess=postprocess, out_dim=out_dim, progress=progress)
+    val_out, _ = predict(model, val_ds, collator, device, amp_dtype, eval_bs, desc="val", **pred_kw)
+    test_out, infer_ex_s = predict(model, test_ds, collator, device, amp_dtype, eval_bs, desc="test", **pred_kw)
+    record_val(step, val_out[mon_pos], verbose=False)
+
+    def prediction_columns(out: np.ndarray, df: pd.DataFrame, cens: np.ndarray) -> tuple[np.ndarray, dict]:
+        """score plus the extra prediction-file columns of the distribution and point heads."""
+        scores = to_scores(out)
+        if args.loss != "dist" and args.loss not in POINT_LOSSES:
+            return scores, {}
+        extra = {"prompt_hash": df["prompt_hash"].to_numpy()} if "prompt_hash" in df.columns else {}
+        extra["censored"] = cens
+        if args.loss == "dist":
+            Q = distmod.quantiles(out, dist_edges, list(distmod.DEFAULT_QUANTILES.values()))
+            extra["pred_mean"] = scores
+            extra.update({name: Q[:, j] for j, name in enumerate(distmod.DEFAULT_QUANTILES)})
+        else:
+            extra["pred_len"] = point_len(out)
+        return scores, extra
+
+    val_scores, val_extra = prediction_columns(val_out, df_val, cens_val)
+    test_scores, test_extra = prediction_columns(test_out, df_test, cens_test)
+    write_predictions(df_val, val_scores, run_dir / "val.parquet", val_extra)
+    write_predictions(df_test, test_scores, run_dir / "test.parquet", test_extra)
+    if args.loss == "dist":
+        np.save(run_dir / "val_probs.npy", val_out.astype(np.float32))
+        np.save(run_dir / "test_probs.npy", test_out.astype(np.float32))
     val_met = _within_model_metrics(val_ds.resp_len, val_scores, val_ds.group)
     test_met = _within_model_metrics(test_ds.resp_len, test_scores, test_ds.group)
+    val_pm = prob_metrics(val_out, val_ds.resp_len.astype(np.float64), cens_val, full=True)
+    test_pm = prob_metrics(test_out, test_ds.resp_len.astype(np.float64), cens_test, full=True)
     bench = bench_single_request(model, test_ds if len(test_ds) else val_ds, device, amp_dtype, n=args.bench_bs1, seed=args.data_seed)
     print(f"[train] val  tau_b={val_met['kendall_tau_b']:.4f} wacc={val_met['weighted_pairwise_acc']:.4f} (n={val_met['n']})")
     print(f"[train] test tau_b={test_met['kendall_tau_b']:.4f} wacc={test_met['weighted_pairwise_acc']:.4f} (n={test_met['n']})")
+    for name, pm in (("val ", val_pm), ("test", test_pm)):
+        if pm:
+            print(f"[train] {name} " + " ".join(f"{k}={v:.4f}" for k, v in pm.items()) + f" (over all rows, CRPS on [1, {cap:g}])")
     print(f"[train] inference {infer_ex_s:.1f} examples/s (batch {eval_bs})"
           + (f"; single request median {bench['infer_ms_per_request_bs1']:.2f} ms" if bench else ""))
 
     if args.save_model:
         torch.save({"state_dict": model.state_dict(), "n_outputs": n_outputs, "pooling": args.pooling,
-                    "encoder": args.encoder}, run_dir / "model.pt")
+                    "encoder": args.encoder, "loss": args.loss, "cap": cap,
+                    "dist_edges": None if dist_edges is None else dist_edges.tolist(), "l1_scale": l1_scale,
+                    "target_log1p_mean": target_mean, "target_log1p_std": target_std}, run_dir / "model.pt")
 
     import transformers
 
@@ -621,6 +796,19 @@ def main(argv: Sequence[str] | None = None) -> dict:
         "target_log1p_std": target_std,
         "bucket_edges": None if bucket_edges is None else [float(e) for e in bucket_edges],
         "bucket_score": "expected bucket index under softmax" if args.loss == "bucket" else None,
+        "cap": cap,
+        "n_bins": None if dist_edges is None else len(dist_edges),
+        "dist_edges": None if dist_edges is None else [float(e) for e in dist_edges],
+        "dist_score": "predicted mean length (geometric bin midpoints; overflow bin at the cap, a lower bound)"
+        if args.loss == "dist" else None,
+        "l1_scale": l1_scale if args.loss == "l1" else None,
+        "pred_len": {"l1": "score * l1_scale (tokens)",
+                     "mse_log": "expm1(score * target_log1p_std + target_log1p_mean) (tokens)"}.get(args.loss),
+        "head_bias_init": "prior" if bias_init else "zero",
+        "censoring": "censored column OR resp_len >= cap" if "censored" in df_train.columns else "resp_len >= cap",
+        "censored_share": {"train": float(cens_train.mean()), "val": float(cens_val.mean()), "test": float(cens_test.mean())},
+        "val_dist_metrics": val_pm or None,
+        "test_dist_metrics": test_pm or None,
         "val_metrics": val_met,
         "test_metrics": test_met,
         "metric_aggregation": "within-model metrics, count-weighted mean over models",

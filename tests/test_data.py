@@ -169,7 +169,7 @@ def test_rows_and_token_counts_match_reference(pipe):
     ref = pipe.ref_kept.drop_duplicates(["prompt_hash", "model"], keep="first").set_index("conversation_id")
     out = pipe.all.set_index("conversation_id")
     assert set(out.index) == set(ref.index)
-    joined = out.join(ref, rsuffix="_ref")
+    joined = out.join(ref.add_suffix("_ref"))
     # Word-level tokenizer without special tokens: token count == number of words.
     assert (joined["prompt_len"] == joined["prompt_len_ref"]).all()
     assert (joined["resp_len"] == joined["resp_len_ref"]).all()
