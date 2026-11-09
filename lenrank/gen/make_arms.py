@@ -1,7 +1,7 @@
 """Turn the generated Qwen responses into the three equal-budget training arms.
 
 Each arm is a directory of train/val/test parquet files in the processed-split schema
-(see DESIGN.md) plus `censored` and `sample_idx`, so `lenrank.train --data_dir <arm>` reads it
+(see the README's data schema) plus `censored` and `sample_idx`, so `lenrank.train --data_dir <arm>` reads it
 like the LMSYS logs:
 
     conversation_id  f"{prompt_hash}-{sample_idx}"

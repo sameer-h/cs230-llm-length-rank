@@ -14,7 +14,7 @@
 #   gen           GEN_STAGES (default: test), resumable; then train_l1 train_l4 train_l20 val
 #   gen_analyze   length stats, between/within-prompt variance, throughput projection
 #   arms          build the 1x / 4x / 20x training arms from the generations
-#   qwen_train    distribution head on one arm (ARM, default arm_1x)
+#   qwen_train    distribution head and L1 on one arm (ARM, default arm_1x); skipped if not built
 #   qwen_eval     metrics on the Qwen test set (20 answers per prompt)
 #
 # Every stage skips work whose outputs already exist, so rerunning after a disconnect resumes.

@@ -1,4 +1,4 @@
-"""Fine-tune a DistilBERT length ranker on processed LMSYS-Chat-1M prompts.
+"""Fine-tune a DistilBERT response-length predictor (distribution head, regressor or ranker).
 
 One run trains one predictor (per-model predictors are separate runs). The encoder scores a
 prompt; higher score = longer predicted response; the scheduler serves the lowest score first.
