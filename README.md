@@ -20,7 +20,7 @@ run in vLLM in fp16 with the model's default sampling settings (temperature 0.7,
 treated as censored. We also use the logged LMSYS replies, which have one reply per prompt, as a
 second test set.
 
-## Where things stand (milestone 1)
+## Progress so far (milestone 1)
 
 Done so far: the LMSYS data pipeline, runs on logged Vicuna-13B replies, the Qwen test set (1,000
 prompts x 20 answers), and the 1x training arm (40,000 prompts x 1, plus a 1,000 x 4 validation
