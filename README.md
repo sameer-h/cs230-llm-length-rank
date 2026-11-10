@@ -1,6 +1,7 @@
 # Learning Calibrated Response-Length Distributions for Fair LLM Scheduling
 
-CS230 (Stanford, Autumn 2026) project by Sameer Hussain and Shannon Komguem.
+CS230 (Stanford, Autumn 2026) project by Sameer Hussain and Shannon Komguem. The full plan is in
+[PROPOSAL.md](PROPOSAL.md).
 
 LLM servers that answer requests first-come-first-served make short requests wait behind long
 ones. We fine-tune a DistilBERT encoder to output a calibrated distribution over a prompt's
