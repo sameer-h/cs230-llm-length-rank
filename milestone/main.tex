@@ -58,37 +58,38 @@ collapsed whitespace), keep one reply per (prompt, model), and split 80/10/10 by
 normalized prompt, so a common prompt never crosses splits. Of 1{,}000{,}000 conversations,
 777{,}453 are English, 774{,}470 pass the filters and 638{,}660 remain after deduplication
 (510{,}087 / 64{,}038 / 64{,}535 train/validation/test). Vicuna-13B answers 46\% of them (236{,}643
-train, 30{,}003 test pairs), which makes it a large single-draw testbed: each prompt has exactly one
-logged reply, whose length we count in GPT-2 tokens~\cite{radford2019gpt2}. The median Vicuna-13B
+train, 30{,}003 test pairs). Each of those prompts has exactly one logged reply, so they make a
+large test of learning from single draws; we count reply length in GPT-2
+tokens~\cite{radford2019gpt2}. The median Vicuna-13B
 reply is 211 tokens, the 90th percentile 510 and the maximum 7{,}841, and prompt length barely
 predicts it (Spearman 0.02).
 
 \textbf{Generations from the scheduled model.} Labels for the main study come from
 Qwen2.5-1.5B-Instruct~\cite{qwen2024qwen25} answering these prompts in vLLM~\cite{kwon2023vllm}
-in fp16 with the model's shipped sampling settings (temperature 0.7, top-$p$ 0.8, top-$k$ 20,
-repetition penalty 1.1) and a 2{,}048-token cap; capped responses are flagged as censored. The
-training budget of 40{,}000 generations is nested: 40{,}000 prompts $\times$ 1 response, the first
-10{,}000 of them $\times$ 4, and the first 2{,}000 $\times$ 20. The test set is 1{,}000 held-out prompts
-$\times$ 20, for 122{,}000 generations in total. The test set, the 1x arm and its validation set
-(1{,}000 prompts $\times$ 4) are done, 64{,}000 generations at 4.6 to 5.1 per second (1{,}450 to
-1{,}600 output tokens per second) on one T4, so the full budget costs about 7 GPU-hours. Test replies
+in fp16 with the model's default sampling settings (temperature 0.7, top-$p$ 0.8, top-$k$ 20,
+repetition penalty 1.1) and a 2{,}048-token cap. Responses that hit the cap are marked as censored.
+Each training arm gets the same budget of 40{,}000 generations, and the arms are nested: 40{,}000
+prompts $\times$ 1 response, the first 10{,}000 of them $\times$ 4, and the first 2{,}000 $\times$ 20. The test set is 1{,}000 held-out prompts
+$\times$ 20, for 122{,}000 generations in total. We have finished the test set, the 1x arm and its
+validation set (1{,}000 prompts $\times$ 4). These 64{,}000 generations ran at 4.6 to 5.1 per second
+on one T4, so the full design will take about 7 GPU-hours. Test replies
 have a median length of 215 Qwen tokens and a 90th percentile of 699, and 1.3\% hit the cap; the 1x
 training answers look the same (median 205, 1.3\% capped).
 
-\textbf{How much of the length is predictable?} Resampling a prompt changes its reply length, which
-caps any prompt-only predictor. In the LMSYS logs, 25{,}756 Vicuna-13B prompts were answered two or
+\textbf{Label noise.} Asking the same prompt again gives a reply of a different length, which limits
+how well any predictor that only sees the prompt can do. In the LMSYS logs, 25{,}756 Vicuna-13B prompts were answered two or
 more times; ranking one reply's length by another's gives Kendall $\tau_b=0.668$ (95\% bootstrap CI
 0.663 to 0.673). On the Qwen test set, 84\% of the variance of log length lies between prompts
-(ICC 0.84), so the prompt carries most of the signal, yet for the median prompt the 90th-percentile
-reply is 2.0 times as long as the 10th-percentile reply. Two draws of the same prompt agree at
+(ICC 0.84). Still, for the median prompt the 90th-percentile reply is 2.0 times as long as the
+10th-percentile reply. Two draws of the same prompt agree at
 $\tau_b=0.697$ (0.670 to 0.722), and the mean of the other 19 draws ranks a held-out draw at
-$\tau_b=0.750$ (0.728 to 0.772), which approximates the best a prompt-only predictor can score
-against single draws.
+$\tau_b=0.750$ (0.728 to 0.772). The second number is roughly the best a prompt-only predictor can
+reach against single draws.
 
 \section{Approach}
 \textbf{Model and loss.} A DistilBERT encoder (\texttt{distilbert-base-uncased}, mean pooling)
-feeds a linear head giving probabilities $p_\theta(b \mid x)$ over 64 length bins: 63 log-spaced
-bins over $[1, y_{\max})$ and one overflow bin for $Y \ge y_{\max} = 2{,}048$. We train on all
+feeds a linear head that outputs probabilities $p_\theta(b \mid x)$ over 64 length bins, 63 of them
+log-spaced over $[1, y_{\max})$ plus one overflow bin for $Y \ge y_{\max} = 2{,}048$. We train on all
 responses $y_{ij}$ to prompts $x_i$ with the censored negative log-likelihood
 \begin{equation}
 \mathcal{L}(\theta) = -\sum_{i,j}\Big[(1-c_{ij})\log p_\theta\big(b(y_{ij})\mid x_i\big)
@@ -105,9 +106,9 @@ point predictor of SSJF~\cite{qiu2024ssjf}), MSE on $\log(1+y)$, and ListMLE
 ranking~\cite{xia2008listmle,fu2024efficient}. TIE's regression onto per-prompt log-t
 parameters~\cite{zheng2026tie} needs the 20-response training arm and comes next.
 
-\textbf{Metrics.} Continuous ranked probability score (CRPS) on $[1, y_{\max}]$, in tokens; for a
-point prediction it reduces to absolute error, so distributional and point methods share one scale.
-We also report 50\% and 90\% central-interval coverage and Kendall $\tau_b$ of the predicted mean
+\textbf{Metrics.} Our main metric is the continuous ranked probability score (CRPS) on
+$[1, y_{\max}]$, in tokens. For a point prediction CRPS is just the absolute error, so distributional
+and point methods are compared on the same scale. We also report 50\% and 90\% central-interval coverage and Kendall $\tau_b$ of the predicted mean
 and median.
 
 \textbf{Training.} AdamW~\cite{loshchilov2019adamw}, learning rate $3\times10^{-5}$, weight decay
@@ -121,23 +122,23 @@ losses, metrics, generation pipeline and simulator are our own.
 Poisson arrivals and service time proportional to length, and validated it against queueing
 theory: FCFS matches the Pollaczek-Khinchine mean wait~\cite{kleinrock1975queueing} within 0.6\%
 and shortest-first with true lengths matches the non-preemptive SJF
-formula~\cite{conway1967scheduling} within 0.3\%. It is the base for the continuous-batching,
-preemptive simulator below.
+formula~\cite{conway1967scheduling} within 0.3\%. We will extend it to continuous batching and
+preemption.
 
-\textbf{Remaining work.} In order: (1) generate the 4- and 20-response arms and run the budget
+\textbf{Remaining work.} In order, we will (1) generate the 4- and 20-response arms and run the budget
 study (three seeds per arm), with TIE as the 20-response baseline; (2) extend the
-simulator to continuous batching, draw true lengths from each test prompt's 20 responses, and
-charge recompute time on preemption; (3) implement the Gittins-index
+simulator to continuous batching, drawing true lengths from each test prompt's 20 responses and
+charging recompute time on preemption; (3) implement the Gittins-index
 scheduler~\cite{aalto2009gittins} and the fairness deadline of $S/(1-\rho)$ times the predicted
-90th-percentile service time, and sweep $S$ at loads from 50\% to 95\%; (4) report mean and p90
+90th-percentile service time, sweeping $S$ at loads from 50\% to 95\%; and (4) report mean and p90
 latency and expected slowdown per length decile against the $1/(1-\rho)$
 line~\cite{wierman2003classifying}.
 
 \section{Partial Results}
 \textbf{Learning from single draws: logs.} Table~\ref{tab:results}a reports held-out results on the
 30{,}003 logged Vicuna-13B test replies, one per prompt. The distribution head, trained on single
-draws, is well calibrated: its 90\% intervals contain 91.7\% of true lengths and its 50\% intervals
-51.0\%, and its coverage stays within 2.1 points of nominal from 10\% to 90\%
+draws, is well calibrated. Its 90\% intervals contain 91.7\% of true lengths, its 50\% intervals
+contain 51.0\%, and its coverage stays within 2.1 points of nominal from 10\% to 90\%
 (Figure~\ref{fig:calibration}). Its CRPS is 29\% below the best point predictor. Part of that gap is
 structural, since a point forecast cannot express uncertainty, but the head's median has a mean
 absolute error of 82.3 tokens, the same as L1 regression (82.9), so calibration costs no point
@@ -146,17 +147,18 @@ agreement between two logged replies to the same prompt. Training takes 18.6 min
 prompts on a T4, and scoring one prompt takes 5.7 ms.
 
 \textbf{Learning from single draws: Qwen.} Figure~\ref{fig:qwen} shows the 20{,}000 Qwen test
-lengths: heavy-tailed, lumpy, with a cluster of very short replies and a spike at the cap. These labels
-are a harder test than the logs: 1.3\% are censored (0.01\% of logged replies reach the cap), and 20
-draws per prompt let us score each predicted distribution against the prompt's own spread. Trained on
-the 1x arm, one answer for each of 40{,}000 prompts, the head still calibrates
-(Table~\ref{tab:results}b): 92.9\% of the 20{,}000 test answers fall inside its 90\% intervals and
-53.7\% inside its 50\% intervals, erring on the wide side by at most 4.3 points. CRPS is 26\% below
+lengths. The distribution is heavy-tailed, with a cluster of very short replies and a spike at the
+cap. These labels are a harder test than the logs for two reasons. First, 1.3\% of them are censored,
+while only 0.01\% of logged replies reach the cap. Second, with 20 draws per prompt we can score each
+predicted distribution against that prompt's own spread. Trained on
+the 1x arm, one answer for each of 40{,}000 prompts, the head is still close to calibrated
+(Table~\ref{tab:results}b). Its 90\% intervals contain 92.9\% of the 20{,}000 test answers and its
+50\% intervals 53.7\%, so the intervals are slightly too wide, by at most 4.3 points. CRPS is 26\% below
 L1 regression, the median's absolute error is within 1.1\% of L1's (131.0 vs.\ 129.6 tokens), and
-the predicted mean matches the observed mean (315 vs.\ 316 tokens). Ranking has the most room left.
-Every method ranks prompts by their mean answer length at $\tau_b$ 0.62 to 0.63, yet that 20-answer
-mean is nearly noise-free (its sampling variance is about 1\% of the between-prompt variance of log
-length), so most of the gap to a perfect ranking is model error, not label noise. Each number comes
+the predicted mean matches the observed mean (315 vs.\ 316 tokens). Ranking is where we see the
+most room to improve. Every method ranks prompts by their mean answer length at $\tau_b$ 0.62 to 0.63.
+That 20-answer mean is nearly noise-free (its sampling variance is about 1\% of the between-prompt
+variance of log length), so most of the gap to a perfect ranking comes from the model. Each number comes
 from one run; the budget study uses three seeds per arm.
 
 \begin{table}[h]

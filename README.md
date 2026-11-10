@@ -1,28 +1,33 @@
 # Learning Calibrated Response-Length Distributions for Fair LLM Scheduling
 
-CS230 (Stanford, Autumn 2026) project by Sameer Hussain and Shannon Komguem. The full plan is in
-[PROPOSAL.md](PROPOSAL.md).
+Our CS230 project (Stanford, Autumn 2026), by Sameer Hussain and Shannon Komguem. The full plan is
+in [PROPOSAL.md](PROPOSAL.md).
 
-LLM servers that answer requests first-come-first-served make short requests wait behind long
-ones. We fine-tune a DistilBERT encoder to output a calibrated distribution over a prompt's
-response length: probabilities over 64 log-spaced length bins, trained with a censored negative
-log-likelihood. We study (1) how to spend a fixed budget of 40,000 generations on training it
-(40,000 prompts x 1 response, 10,000 x 4, or 2,000 x 20), and (2) a preemptive scheduler that uses
-the predicted distribution (Gittins index) with a per-request fairness deadline.
+If an LLM server answers requests in arrival order, a quick question can end up stuck behind a long
+essay. Knowing roughly how long each response will be lets a scheduler do better. We train
+DistilBERT to read a prompt and predict a distribution over the response length (64 log-spaced
+bins, trained with a censored likelihood), instead of a single number. Then we want to answer two
+questions:
 
-Labels come from Qwen2.5-1.5B-Instruct answering English first-turn LMSYS-Chat-1M prompts in vLLM,
-in fp16 with the model's own sampling settings (temperature 0.7, top-p 0.8, top-k 20, repetition
-penalty 1.1) and a 2,048-token cap; capped responses are censored. The logged LMSYS replies, one
-per prompt, are a second testbed for learning from single draws.
+1. With a fixed budget of 40,000 generations, is it better to answer 40,000 prompts once, 10,000
+   prompts 4 times each, or 2,000 prompts 20 times each?
+2. Does a scheduler that uses the whole predicted distribution (a Gittins index plus a fairness
+   deadline) do better than one that only has a point estimate?
 
-## Status (milestone 1, November 2026)
+The labels come from Qwen2.5-1.5B-Instruct answering English first-turn prompts from LMSYS-Chat-1M,
+run in vLLM in fp16 with the model's default sampling settings (temperature 0.7, top-p 0.8, top-k
+20, repetition penalty 1.1). Responses are capped at 2,048 tokens, and the ones that hit the cap are
+treated as censored. We also use the logged LMSYS replies, which have one reply per prompt, as a
+second test set.
 
-Done: the LMSYS data pipeline and the runs on logged Vicuna-13B replies; the Qwen test set (1,000
-prompts x 20 answers); the 1x training arm (40,000 prompts x 1) with its validation set (1,000 x
-4). Not done yet: the 4x and 20x arms, three seeds per arm, the TIE baseline, the
-continuous-batching simulator, and the Gittins and fairness-deadline schedulers.
+## Where things stand (milestone 1)
 
-Held-out results so far, one run each (CRPS in tokens, lower is better):
+Done so far: the LMSYS data pipeline, runs on logged Vicuna-13B replies, the Qwen test set (1,000
+prompts x 20 answers), and the 1x training arm (40,000 prompts x 1, plus a 1,000 x 4 validation
+set). Still to do: the 4x and 20x arms, three seeds per arm, the TIE baseline, the
+continuous-batching simulator, and the schedulers themselves.
+
+Results so far, one run each (CRPS is in tokens, lower is better):
 
 | Test set | Method | CRPS | 90% / 50% coverage | Kendall tau_b |
 | --- | --- | --- | --- | --- |
@@ -31,15 +36,11 @@ Held-out results so far, one run each (CRPS in tokens, lower is better):
 | Qwen 1x arm, 1,000 prompts x 20 | distribution head | 96.0 | 92.9% / 53.7% | 0.619 (mean) / 0.628 (median) |
 | | L1 regression | 129.6 | n/a | 0.629 |
 
-How to read these:
-
-- Trained on one answer per prompt, the head's intervals cover close to their nominal level. They
-  run slightly wide: up to 2.1 points over nominal on the logs and 4.3 on Qwen.
-- Point accuracy matches L1 regression (the head's median has MAE 131.0 vs 129.6 Qwen tokens), so
-  the lower CRPS comes from expressing uncertainty rather than from better point predictions.
-- Ranking is the weak spot. On Qwen, tau_b is computed against each prompt's 20-answer mean, which
-  is nearly noise-free, so most of the gap to a perfect ranking is model error.
-- Nothing here measures scheduling yet; that is the second half of the project.
+In short: even though every training prompt has just one answer, the predicted intervals come out
+close to calibrated. They are a little too wide (by up to 2 points on the logs and 4 on Qwen). CRPS
+is 26 to 29% lower than L1 regression with about the same point accuracy, so the gain comes from
+modeling uncertainty. Ranking is about the same for every method, and on Qwen most of what is left
+there is model error. We haven't tested any scheduling yet; that's the second half of the project.
 
 ## Repository layout
 
@@ -78,8 +79,8 @@ hf auth login   # read token; accept the dataset license first:
                 # https://huggingface.co/datasets/lmsys/lmsys-chat-1m
 ```
 
-Generation additionally needs vLLM on a CUDA GPU (`pip install vllm`); without it,
-`lenrank.gen.generate --backend auto` falls back to Hugging Face `generate`, which is much slower.
+Generating with Qwen also needs vLLM on a CUDA GPU (`pip install vllm`). Without it,
+`lenrank.gen.generate --backend auto` falls back to Hugging Face `generate`, which works but is much slower.
 
 ## Running
 
@@ -97,7 +98,7 @@ bash scripts/run_milestone.sh <stage> [<stage> ...]
 | `qwen_train`, `qwen_eval` | Distribution head and L1 regression on one arm (`ARM`), scored on the 1,000 x 20 test set; arms not generated yet are skipped |
 | `extras` | Cheap reference predictors (prompt length, TF-IDF, random, oracle) |
 
-Every stage skips finished work, so rerunning after an interruption resumes. Paths and settings
+Every stage skips work that is already done, so if a run gets interrupted you can just rerun it. Paths and settings
 are environment variables listed at the top of the script (`DATA_DIR`, `RESULTS_DIR`, `GEN_DIR`,
 `ARMS_DIR`, `MAX_TRAIN`, `CAP`, ...). On Google Colab, open `notebooks/colab_milestone_v2.ipynb`.
 
