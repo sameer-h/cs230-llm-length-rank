@@ -279,6 +279,119 @@ def test_limit_prompts_then_full_run_extends_the_partial_chunk(env, tmp_path):
     assert run_gen(env, out, "--stage", "test", "--limit_prompts", "3", "--no_save_text")["nothing_to_do"]
 
 
+def test_chunk_callback_runs_after_each_chunk_is_written(env, tmp_path):
+    out = tmp_path / "callback"
+    args = generate.build_parser().parse_args([
+        *env["base"], "--out_dir", str(out), "--stage", "test",
+        "--limit_prompts", "3", "--chunk_prompts", "1", "--no_save_text",
+    ])
+    completed = []
+
+    def checkpoint(path):
+        assert path.is_file()
+        assert G.read_chunk_meta(path)["n_rows"] == 20
+        assert len(pd.read_csv(out / "throughput.csv")) == len(completed) + 1
+        assert (out / "prompts_test.parquet").is_file()
+        completed.append(path)
+
+    summary = generate.run(args, on_chunk_complete=checkpoint)
+    assert summary["stages"]["test"]["chunks_written"] == 3
+    assert len(completed) == 3
+    assert all(path.is_file() for path in completed)
+    assert all(path.parent.name == "test" for path in completed)
+
+
+def test_chunk_callback_failure_stops_run_and_rerun_skips_completed_chunk(env, tmp_path):
+    out = tmp_path / "callback_failure"
+    args = generate.build_parser().parse_args([
+        *env["base"], "--out_dir", str(out), "--stage", "test",
+        "--limit_prompts", "2", "--chunk_prompts", "1",
+    ])
+
+    def fail(_path):
+        raise RuntimeError("commit failed")
+
+    with pytest.raises(RuntimeError, match="commit failed"):
+        generate.run(args, on_chunk_complete=fail)
+    completed = []
+    summary = generate.run(args, on_chunk_complete=completed.append)
+    assert summary["stages"]["test"]["chunks_written"] == 1
+    assert [path.name for path in completed] == ["chunk_00001.parquet"]
+
+
+def test_modal_wrapper_passes_volume_paths_and_commits(monkeypatch, tmp_path):
+    pytest.importorskip("modal")
+    from scripts import modal_generate
+
+    calls = []
+
+    class FakeVolume:
+        def reload(self):
+            calls.append("reload")
+
+        def commit(self):
+            calls.append("commit")
+
+    def fake_run(args, on_chunk_complete):
+        assert args.data_dir == "/data/processed"
+        assert args.out_dir == "/data/qwen_gen"
+        assert args.stage == ["test", "train_l1"]
+        assert args.backend == "vllm"
+        assert args.attention_backend == "TRITON_ATTN"
+        assert args.limit_prompts == 2
+        on_chunk_complete(tmp_path / "chunk.parquet")
+        return {"ok": True}
+
+    monkeypatch.setattr(modal_generate, "volume", FakeVolume())
+    monkeypatch.setattr(generate, "run", fake_run)
+    result = modal_generate.generate_remote.local(
+        stages="test train_l1", model="model", max_tokens=8, max_model_len=128,
+        max_prompt_tokens=120, gpu_mem=0.85, chunk_gens=20, chunk_prompts=None,
+        seed=0, size_scale=1.0, limit_prompts=2,
+    )
+    assert result == {"ok": True}
+    assert calls == ["reload", "commit", "commit"]
+
+
+def test_modal_launcher_spawns_detached_and_reports_monitoring(monkeypatch, capsys):
+    pytest.importorskip("modal")
+    from contextlib import contextmanager
+    from scripts import modal_generate
+
+    calls = []
+
+    class FakeApp:
+        app_id = "ap-test"
+
+        @contextmanager
+        def run(self, *, detach):
+            calls.append(("run", detach))
+            yield
+            calls.append(("exit",))
+
+        def get_dashboard_url(self):
+            return "https://modal.com/id/ap-test"
+
+    class FakeRemote:
+        def spawn(self, **kwargs):
+            calls.append(("spawn", kwargs))
+            return types.SimpleNamespace(object_id="fc-test")
+
+    monkeypatch.setattr(modal_generate, "app", FakeApp())
+    monkeypatch.setattr(modal_generate, "generate_remote", FakeRemote())
+    modal_generate.launch(["--stages", "test train_l1", "--limit-prompts", "2"])
+    assert calls[0] == ("run", True)
+    assert calls[1][0] == "spawn"
+    assert calls[1][1]["stages"] == "test train_l1"
+    assert calls[1][1]["limit_prompts"] == 2
+    assert calls[1][1]["chunk_gens"] == 4000
+    assert calls[2] == ("exit",)
+    output = capsys.readouterr().out
+    assert "https://modal.com/id/ap-test" in output
+    assert "fc-test" in output
+    assert "modal app logs ap-test -f" in output
+
+
 # ----------------------------------------------------------------------------- vLLM adapter
 
 
@@ -331,10 +444,12 @@ def fake_vllm(monkeypatch):
 
 def test_vllm_backend_requests(env, tmp_path, fake_vllm):
     out = tmp_path / "vllm"
-    summary = run_gen(env, out, "--stage", "test", "--backend", "vllm", "--gpu_mem", "0.8")
+    summary = run_gen(env, out, "--stage", "test", "--backend", "vllm", "--gpu_mem", "0.8",
+                      "--attention_backend", "TRITON_ATTN")
     assert summary["backend"] == "vllm"
     (llm,) = fake_vllm.instances
     assert llm.kwargs["dtype"] == "half" and llm.kwargs["gpu_memory_utilization"] == 0.8
+    assert llm.kwargs["attention_backend"] == "TRITON_ATTN"
     assert llm.kwargs["max_model_len"] == env["max_prompt"] + MAX_TOKENS and llm.kwargs["seed"] == 0
     df = G.read_stage(out, "test")
     assert len(df) == targets()["test"] * 20 and len(llm.calls) == len(G.chunk_paths(out, "test"))

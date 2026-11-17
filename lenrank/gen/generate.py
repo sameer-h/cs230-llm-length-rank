@@ -389,6 +389,8 @@ class VLLMBackend:
         )
         if args.max_num_seqs:
             kwargs["max_num_seqs"] = int(args.max_num_seqs)
+        if args.attention_backend:
+            kwargs["attention_backend"] = args.attention_backend
         self.llm = LLM(**kwargs)
         # The model's generation_config.json defaults (temperature, top_p, top_k, repetition penalty).
         self.base = self.llm.get_default_sampling_params()
@@ -623,7 +625,8 @@ def expand_stages(names: list[str]) -> list[str]:
     return [s for s in STAGE_ORDER if s in names]  # always in design order
 
 
-def run(args) -> dict:
+def run(args, on_chunk_complete: Callable[[Path], None] | None = None) -> dict:
+    """Run requested stages, optionally notifying a caller after each persisted chunk."""
     out_dir = Path(args.out_dir).expanduser()
     out_dir.mkdir(parents=True, exist_ok=True)
     if args.max_prompt_tokens + args.max_tokens > args.max_model_len:
@@ -743,6 +746,8 @@ def run(args) -> dict:
                 t = str(out.text[0, 0])
                 log(f"sample response (rank {r0}, sample {st.sample_start}, {int(out.resp_len[0, 0])} tokens, "
                     f"{out.finish_reason[0, 0]}): {t[:300]!r}{' ...' if len(t) > 300 else ''}")
+            if on_chunk_complete is not None:
+                on_chunk_complete(path)
     if run_secs > 0:
         log(f"done: {run_gens:,} generations in {_fmt_dur(run_secs)} of generation time "
             f"({run_gens / run_secs:.2f} gen/s); throughput log {out_dir / 'throughput.csv'}")
@@ -766,6 +771,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max_prompt_tokens", type=int, default=2048, help="skip prompts whose chat input is longer")
     p.add_argument("--gpu_mem", type=float, default=0.85, help="vLLM gpu_memory_utilization")
     p.add_argument("--max_num_seqs", type=int, default=None, help="vLLM concurrent sequences (default: vLLM's)")
+    p.add_argument("--attention_backend", default=None, help="optional vLLM attention backend")
     p.add_argument("--enforce_eager", action="store_true", help="vLLM without CUDA graphs (faster start, slower decode)")
     p.add_argument("--chunk_gens", type=int, default=4000,
                    help="generations per output chunk; chunk_prompts = ceil(chunk_gens / samples per prompt)")

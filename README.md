@@ -104,6 +104,45 @@ are environment variables listed at the top of the script (`DATA_DIR`, `RESULTS_
 
 Tests (offline, CPU, about a minute): `python -m pytest -q`
 
+## Generating on Modal
+
+The local commands remain unchanged. To prepare LMSYS splits and run Qwen generation on Modal,
+first accept the LMSYS dataset access terms on Hugging Face and create a Modal Secret named
+`huggingface-secret` containing an `HF_TOKEN` read token for that account. Then, from the
+repository root with Python 3.11 or later:
+
+```bash
+pip install -r requirements-modal.txt
+modal setup
+modal volume create lenrank-qwen-data --version=2
+modal run scripts/modal_prepare.py
+python -m scripts.modal_generate --stages "test train_l1"
+```
+
+The preparation step refuses to overwrite an existing `processed` directory. Alternatively,
+upload locally prepared splits with `modal volume put lenrank-qwen-data data/processed processed`.
+The Volume is mounted at `/data`: processed splits are read from `/data/processed`, and
+generation chunks, manifests, and logs are written to `/data/qwen_gen`. The Modal runner commits
+the Volume after each completed chunk, so rerunning the same stage resumes from saved chunks.
+Start with `--stages test --limit-prompts 2` to smoke-test the Modal setup before launching larger
+stages. Rerunning the full stage regenerates any partially filled chunk. Run only one generator
+at a time against this output directory: overlapping runs can overwrite each other's Volume data.
+Do not replace processed splits while generating or resuming; ranks must refer to the same prompts.
+The Python launcher submits a detached Modal app and exits; generation continues if the local
+machine sleeps or disconnects. It prints a dashboard URL, function-call ID, and a command to
+follow logs. Check for failures in those logs or retrieve the result with
+`modal.FunctionCall.from_id("CALL_ID").get()` in Python. The original
+`modal run scripts/modal_generate.py ...` entrypoint remains available; use `--detach` with that
+command if it must survive client disconnection. Download generated results for the existing local
+analysis and arm-building steps with:
+
+```bash
+modal volume get lenrank-qwen-data qwen_gen data/qwen_gen
+```
+
+The Modal image uses Python 3.11, a T4 GPU, and vLLM 0.19.0 with Triton attention. Modal authentication is configured
+locally by `modal setup`; Modal is not required for local generation or tests.
+
 ## Data schema
 
 - `data/processed/{train,val,test}.parquet`: `conversation_id`, `model`, `prompt`, `prompt_hash`,

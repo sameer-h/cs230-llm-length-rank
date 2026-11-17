@@ -27,6 +27,39 @@ SPLIT_NAMES = ("train", "val", "test")
 FILTER_STEPS = ["raw", "first_turn_user_assistant", "english", "nonempty", "not_error"]
 
 
+def test_modal_prepare_publishes_complete_splits_without_overwriting(monkeypatch, tmp_path):
+    pytest.importorskip("modal")
+    from scripts import modal_prepare
+
+    calls = []
+
+    class FakeVolume:
+        def reload(self):
+            calls.append("reload")
+
+        def commit(self):
+            assert (tmp_path / "processed" / "train.parquet").exists()
+            calls.append("commit")
+
+    def fake_prepare(files, staging):
+        assert files == ["raw.parquet"]
+        assert not (tmp_path / "processed").exists()
+        staging.mkdir()
+        (staging / "train.parquet").write_text("prepared")
+        return {"splits": {"train": 1}, "funnel": []}
+
+    monkeypatch.setenv("HF_TOKEN", "test-token")
+    monkeypatch.setattr(modal_prepare, "volume", FakeVolume())
+    monkeypatch.setattr(modal_prepare, "volume_root", tmp_path)
+    monkeypatch.setattr(prep, "resolve_input_files", lambda source, glob: ["raw.parquet"])
+    monkeypatch.setattr(prep, "prepare", fake_prepare)
+    result = modal_prepare.prepare_remote.local()
+    assert result["splits"] == {"train": 1}
+    assert calls == ["reload", "commit"]
+    with pytest.raises(FileExistsError, match="refusing to overwrite"):
+        modal_prepare.prepare_remote.local()
+
+
 def _is_error_reply(text: str) -> bool:
     return (
         "NETWORK ERROR DUE TO HIGH TRAFFIC" in text
