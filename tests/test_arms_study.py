@@ -309,3 +309,39 @@ def test_ranking_head_selects_by_validation_tau_and_is_not_scored(tmp_path, monk
     monkeypatch.setattr(launcher.analyze_remote, "spawn", lambda *a: pytest.fail("no analysis for ranking heads"))
     status = launcher.study_remote.local([spec], "rank", "arms", {"source_sha256": "abc"})
     assert status["state"] == "completed" and status["finished"] == ["listmle-1x-s0"] and "analysis" not in status
+
+
+def test_diagnostics_tables(study, tmp_path, monkeypatch):
+    out = A.diagnostics(study["runs"], study["root"] / "arms", tmp_path / "diag", cap=2048, n_bins=64)
+    loss = pd.read_csv(tmp_path / "diag" / "train_loss.csv")
+    assert len(loss) == len(out["train_loss"]) and set(loss["head"]) == {"dist", "l1", "gaussian"}
+    one = loss[(loss["head"] == "dist") & (loss["arm"] == "4x") & (loss["seed"] == 1)]
+    log = pd.read_csv(study["runs"] / "dist-4x-s1" / "train_log.csv")
+    assert one["epoch"].tolist() == list(range(1, len(one) + 1)) and len(one) <= 3
+    assert one["train_loss"].iloc[0] == pytest.approx(log.loc[log["epoch"] <= 1, "loss"].mean())
+    lengths = pd.read_csv(tmp_path / "diag" / "lengths.csv")
+    assert set(lengths["split"]) == {"train_1x", "train_4x", "val", "test"}
+    assert lengths.groupby("split")["count"].sum().to_dict() == {"train_1x": 240, "train_4x": 240, "val": 240, "test": 480}
+    assert lengths.groupby("split").size().eq(64).all()
+    stats = pd.read_csv(tmp_path / "diag" / "length_stats.csv").set_index("split")
+    assert stats.loc["train_1x", "n_prompts"] == 240 and stats.loc["train_4x", "n_prompts"] == 60
+    assert stats.loc["test", "responses_per_prompt"] == 6
+    assert stats.loc["test", "median"] == pytest.approx(study["test"]["resp_len"].median())
+
+    class Volume:
+        def reload(self):
+            pass
+
+        def commit(self):
+            pass
+
+    monkeypatch.setattr(launcher, "ROOT", study["root"])
+    monkeypatch.setattr(launcher, "volume", Volume())
+    (study["root"] / "arm_runs").mkdir(exist_ok=True)
+    if not (study["root"] / "arm_runs" / "unit").exists():
+        (study["root"] / "arm_runs" / "unit").symlink_to(study["runs"])
+    result = launcher.diagnose_remote.local("unit", 2048, (), "arms")
+    assert (study["root"] / "arm_studies/unit/diagnostics/lengths.csv").is_file() and result["runs"] == 12
+    path = tmp_path / "request.json"
+    path.write_text(json.dumps({**study["request"], "action": "diagnose"}))
+    assert launcher.load_request(path)["action"] == "diagnose"
