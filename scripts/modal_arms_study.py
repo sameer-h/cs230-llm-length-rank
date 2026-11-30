@@ -32,6 +32,7 @@ import json
 import shutil
 import subprocess
 import tempfile
+import time
 import traceback
 from datetime import datetime, timezone
 from pathlib import Path
@@ -56,7 +57,9 @@ MODEL_TAG = "qwen2.5-1.5b-instruct"
 TRAINING = {"encoder": "distilbert-base-uncased", "encoder_revision": "12040accade4e8a0f71eabdb258fecc2e7e948be",
             "pooling": "mean", "dropout": 0.1, "max_len": 512, "batch_size": 32, "learning_rate": 3e-5,
             "weight_decay": 0.01, "warmup_frac": 0.06, "grad_clip": 1.0, "precision": "auto", "cap": 2048, "n_bins": 64}
-REQUEST_KEYS = {"action", "study", "heads", "arms", "seeds", "epochs", "patience", "max_train", "arms_name", "include"}
+REQUEST_KEYS = {"action", "study", "heads", "arms", "seeds", "epochs", "patience", "max_train", "arms_name", "include",
+                "wait_hours"}
+WAIT_POLL_S = 60.0
 
 
 def _name(value: str) -> str:
@@ -76,10 +79,11 @@ def load_request(path: str | Path) -> dict:
     seeds, epochs (the most a run trains; the learning-rate schedule spans them), patience
     (epochs without a better validation CRPS before a run stops) and optionally action
     ("launch", the default, or "analyze"), max_train (rows per arm, for smoke tests only),
-    arms_name (prepared arms directory on the Volume, default qwen_arms_v1) and include (other
-    studies whose finished runs join this study's comparison, e.g. a baseline trained separately).
+    arms_name (prepared arms directory on the Volume, default qwen_arms_v1), include (other
+    studies whose finished runs join this study's comparison, e.g. a baseline trained separately)
+    and wait_hours (how long to wait for the arms directory if it is still being built).
     """
-    request = {"action": "launch", "max_train": None, "arms_name": "qwen_arms_v1", "include": [],
+    request = {"action": "launch", "max_train": None, "arms_name": "qwen_arms_v1", "include": [], "wait_hours": 0,
                **json.loads(Path(path).read_text())}
     missing, extra = REQUEST_KEYS - set(request), set(request) - REQUEST_KEYS
     if missing or extra:
@@ -91,6 +95,8 @@ def load_request(path: str | Path) -> dict:
         raise ValueError("include must be a list of other study names")
     for other in request["include"]:
         _name(other)
+    if not isinstance(request["wait_hours"], (int, float)) or request["wait_hours"] < 0:
+        raise ValueError("wait_hours must be a number of hours, zero or more")
     return request
 
 
@@ -145,7 +151,8 @@ def _write_json(path: Path, obj: dict) -> None:
     path.write_text(json.dumps(obj, indent=2, default=str))
 
 
-@app.function(image=image, gpu="T4", timeout=3 * 60 * 60, volumes={"/data": volume}, max_containers=9)
+# A10G: with four times the training rows a run takes about 2.5 hours on a T4.
+@app.function(image=image, gpu="A10G", timeout=6 * 60 * 60, volumes={"/data": volume}, max_containers=9)
 def run_remote(spec: dict, study: str, arms_name: str, source: dict) -> dict:
     from lenrank import eval_dist, train
 
@@ -230,8 +237,9 @@ def diagnose_remote(study: str, cap: float = 2048, include: tuple[str, ...] = ()
     return {"diagnostics": str(out), "runs": int(tables["train_loss"].groupby(["head", "arm", "seed"]).ngroups)}
 
 
-@app.function(image=image, cpu=1, timeout=12 * 60 * 60, volumes={"/data": volume})
-def study_remote(specs: list[dict], study: str, arms_name: str, source: dict, include: tuple[str, ...] = ()) -> dict:
+@app.function(image=image, cpu=1, timeout=24 * 60 * 60, volumes={"/data": volume})
+def study_remote(specs: list[dict], study: str, arms_name: str, source: dict, include: tuple[str, ...] = (),
+                 wait_hours: float = 0.0) -> dict:
     study, arms_name = _name(study), _name(arms_name)
     volume.reload()
     study_dir = ROOT / "arm_studies" / study
@@ -247,6 +255,16 @@ def study_remote(specs: list[dict], study: str, arms_name: str, source: dict, in
 
     save()
     try:
+        if wait_hours:  # the arms may still be on their way (a generation job writes them when it finishes)
+            report, deadline = ROOT / arms_name / "cap_report.json", time.monotonic() + 3600 * wait_hours
+            while not report.exists() and time.monotonic() < deadline:
+                if status["state"] != "waiting for arms":
+                    save(state="waiting for arms")
+                time.sleep(WAIT_POLL_S)
+                volume.reload()
+            if not report.exists():
+                raise FileNotFoundError(f"{report.parent} did not appear within {wait_hours} hours")
+            save(state="running")
         calls = {spec["run_id"]: run_remote.spawn(spec, study, arms_name, source) for spec in specs}
         save(function_calls={name: call.object_id for name, call in calls.items()})
         for name, call in calls.items():
@@ -297,7 +315,8 @@ def launch(argv: list[str] | None = None) -> None:
         elif request["action"] == "diagnose":
             call = diagnose_remote.spawn(request["study"], TRAINING["cap"], tuple(request["include"]), request["arms_name"])
         else:
-            call = study_remote.spawn(specs, request["study"], request["arms_name"], source_info(), tuple(request["include"]))
+            call = study_remote.spawn(specs, request["study"], request["arms_name"], source_info(),
+                                      tuple(request["include"]), float(request["wait_hours"]))
         print(f"Study: {request['study']} ({request['action']}, {len(specs)} runs)\nApp: {app.get_dashboard_url()}\n"
               f"Function call: {call.object_id}\nLogs: modal app logs {app.app_id} -f", flush=True)
 
