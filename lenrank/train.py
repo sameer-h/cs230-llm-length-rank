@@ -59,11 +59,12 @@ from torch.utils.data import DataLoader
 from tqdm.auto import tqdm
 
 from lenrank import dist as distmod
+from lenrank import gaussian
 from lenrank import losses as lossmod
 from lenrank.data.dataset import EpochBatchSampler, PadCollator, PromptDataset, load_split, subsample_positions
 from lenrank.models.encoder import LengthRanker
 
-LOSSES = ("mse_log", "pairwise", "pairwise_weighted", "listmle", "bucket", "l1", "dist")
+LOSSES = ("mse_log", "pairwise", "pairwise_weighted", "listmle", "bucket", "l1", "dist", "gaussian")
 RANKING_LOSSES = ("pairwise", "pairwise_weighted", "listmle")
 POINT_LOSSES = ("mse_log", "l1")  # prediction files carry pred_len (tokens)
 PRED_COLUMNS = ["conversation_id", "model", "prompt_len", "resp_len", "score"]
@@ -74,7 +75,7 @@ DIST_PRED_COLUMNS = ["pred_mean", *distmod.DEFAULT_QUANTILES]
 
 def val_history_columns(loss: str) -> list[str]:
     """Monitoring columns: ranking metrics, plus NLL / CRPS for the distribution and L1 heads."""
-    extra = {"dist": ["val_nll", "val_crps"], "l1": ["val_crps"]}.get(loss, [])
+    extra = {"dist": ["val_nll", "val_crps"], "gaussian": ["val_nll", "val_crps"], "l1": ["val_crps"]}.get(loss, [])
     return VAL_HISTORY_COLUMNS + extra
 
 
@@ -238,6 +239,8 @@ def make_loss_fn(
     censored: np.ndarray | None = None,
     l1_scale: float = 1.0,
     cap: float | None = None,
+    gaussian_scale: float = 1.0,
+    sigma_floor: float = 1e-3,
 ) -> Callable[[torch.Tensor, dict], torch.Tensor]:
     """Return f(model_output, batch) -> scalar loss. Pairs stay within `batch['group']`.
 
@@ -251,6 +254,8 @@ def make_loss_fn(
             c = None if cens_t is None else cens_t[batch["index"]]
             return lossmod.dist_nll_loss(out, batch["resp_len"], c, dist_edges)
         lengths = batch["resp_len"].to(out.device)
+        if loss == "gaussian":
+            return gaussian.nll_torch(out, lengths, gaussian_scale, sigma_floor)
         if loss == "l1":
             return lossmod.l1_loss(out, lengths, l1_scale, cap)
         group = batch["group"].to(out.device)
@@ -430,6 +435,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--models", nargs="+", default=None, help="answering models to train on (default: all in train)")
     p.add_argument("--loss", required=True, choices=LOSSES)
     p.add_argument("--encoder", default="distilbert-base-uncased", help="Hub id or local directory")
+    p.add_argument("--encoder_revision", default=None, help="optional Hugging Face model and tokenizer revision")
     p.add_argument("--pooling", default="mean", choices=["mean", "cls"])
     p.add_argument("--dropout", type=float, default=0.1)
     p.add_argument("--max_len", type=int, default=512, help="prompt truncation length (tokens)")
@@ -464,8 +470,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--num_workers", type=int, default=0)
     p.add_argument("--log_every", type=int, default=50)
     p.add_argument("--eval_every_steps", type=int, default=None)
+    p.add_argument("--eval_every_epoch", action="store_true", help="evaluate validation at each complete epoch")
     p.add_argument("--bench_bs1", type=int, default=200, help="single-prompt latency passes (0 to skip)")
     p.add_argument("--save_model", action="store_true")
+    p.add_argument("--validation_only", action="store_true", help="do not load or evaluate the test split")
+    p.add_argument("--gaussian_sigma_floor", type=float, default=1e-3,
+                   help="minimum standard deviation in training-scale units")
     p.add_argument("--no_progress", action="store_true", help="disable tqdm bars")
     return p.parse_args(argv)
 
@@ -479,7 +489,10 @@ def _fmt_eta(seconds: float) -> str:
     return f"{h:d}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
 
 
-def main(argv: Sequence[str] | None = None) -> dict:
+def main(argv: Sequence[str] | None = None, on_epoch_complete: Callable[[int], bool | None] | None = None,
+         checkpoint_path: Path | None = None, resume: bool = False) -> dict:
+    if resume and checkpoint_path is None:
+        raise ValueError("resuming requires a checkpoint path")
     args = parse_args(argv)
     t_start = time.perf_counter()
     set_seed(args.seed)
@@ -500,7 +513,7 @@ def main(argv: Sequence[str] | None = None) -> dict:
     del train_all
     df_train = df_train.iloc[subsample_positions(df_train["model"], args.max_train, args.data_seed)].reset_index(drop=True)
     df_val = load_split(args.data_dir, "val", models)
-    df_test = load_split(args.data_dir, "test", models)
+    df_test = df_val.iloc[:0].copy() if args.validation_only else load_split(args.data_dir, "test", models)
     mon_pos = subsample_positions(df_val["model"], args.max_eval, args.data_seed)
 
     # Censoring: an explicit `censored` column (generated data) when present, else resp_len >= cap.
@@ -518,7 +531,7 @@ def main(argv: Sequence[str] | None = None) -> dict:
 
     from transformers import AutoTokenizer
 
-    tokenizer = AutoTokenizer.from_pretrained(args.encoder)
+    tokenizer = AutoTokenizer.from_pretrained(args.encoder, revision=args.encoder_revision)
     if tokenizer.pad_token_id is None:
         raise SystemExit("[train] tokenizer has no pad token")
     model_to_id = {m: i for i, m in enumerate(models)}
@@ -544,10 +557,17 @@ def main(argv: Sequence[str] | None = None) -> dict:
     if args.loss == "dist":
         dist_edges = distmod.make_log_bins(cap, args.n_bins)
         n_outputs = len(dist_edges)
+    gaussian_scale = max(float(train_L.mean()), 1.0)
+    if args.gaussian_sigma_floor <= 0 or not math.isfinite(args.gaussian_sigma_floor):
+        raise ValueError("gaussian_sigma_floor must be finite and positive")
+    if args.loss == "gaussian":
+        n_outputs = 2
     if args.loss == "l1":
         l1_scale = float(np.minimum(train_L, cap).mean())
     postprocess = (lambda o: torch.softmax(o, dim=-1)) if args.loss == "dist" else None
-    out_dim = n_outputs if args.loss == "dist" else None
+    if args.loss == "gaussian":
+        postprocess = lambda o: gaussian.parameters(o, gaussian_scale, args.gaussian_sigma_floor)
+    out_dim = n_outputs if args.loss in ("dist", "gaussian") else None
     hist_cols = val_history_columns(args.loss)
 
     batch_by_model = args.batch_by_model == "on" or (
@@ -574,16 +594,25 @@ def main(argv: Sequence[str] | None = None) -> dict:
     eval_bs = args.eval_batch_size or 2 * args.batch_size
 
     # ---- model ----------------------------------------------------------------------------
-    model = LengthRanker(args.encoder, n_outputs=n_outputs, pooling=args.pooling, dropout=args.dropout).to(device)
+    model = LengthRanker(args.encoder, n_outputs=n_outputs, pooling=args.pooling, dropout=args.dropout,
+                         revision=args.encoder_revision).to(device)
+    encoder_revision = getattr(model.encoder.config, "_commit_hash", None)
     bias_init = args.head_bias_init == "prior" and args.loss in ("dist", "l1")
     if bias_init:
         init_head_bias(model, args.loss, train_L, cens_train, dist_edges, l1_scale, cap)
+    if args.loss == "gaussian" and args.head_bias_init == "prior":
+        sigma0 = max(float(train_L.std()) / gaussian_scale - args.gaussian_sigma_floor, 1e-4)
+        with torch.no_grad():
+            model.head.bias[0] = float(train_L.mean()) / gaussian_scale
+            model.head.bias[1] = sigma0 + math.log(-math.expm1(-sigma0))
+        bias_init = True
     n_params = sum(p.numel() for p in model.parameters())
     optimizer = make_optimizer(model, args.lr, args.weight_decay)
     scheduler = linear_warmup_decay(optimizer, warmup_steps, total_steps)
     scaler = torch.amp.GradScaler("cuda", enabled=amp_dtype == torch.float16)
     loss_fn = make_loss_fn(args.loss, target_mean, target_std, bucket_edges,
-                           dist_edges=dist_edges, censored=cens_train, l1_scale=l1_scale, cap=cap)
+                           dist_edges=dist_edges, censored=cens_train, l1_scale=l1_scale, cap=cap,
+                           gaussian_scale=gaussian_scale, sigma_floor=args.gaussian_sigma_floor)
     precision_name = {None: "fp32", torch.bfloat16: "bf16", torch.float16: "fp16+GradScaler"}[amp_dtype]
 
     counts = df_train["model"].value_counts()
@@ -606,6 +635,31 @@ def main(argv: Sequence[str] | None = None) -> dict:
     val_history: list[dict] = []
     step, n_ex, n_tok = 0, 0, 0
     train_time = 0.0
+    start_epoch = 0
+    if resume:
+        checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=False)
+        if (checkpoint["args"] != vars(args) or checkpoint["steps_per_epoch"] != steps_per_epoch
+                or checkpoint["total_steps"] != total_steps or checkpoint["device"] != device.type
+                or checkpoint["torch_version"] != str(torch.__version__)):
+            raise ValueError("training checkpoint is incompatible with this configuration or runtime")
+        start_epoch = checkpoint["epoch"]
+        if not 0 < start_epoch <= args.epochs or checkpoint["step"] != start_epoch * steps_per_epoch:
+            raise ValueError("training checkpoint is not a complete epoch")
+        model.load_state_dict(checkpoint["model"])
+        optimizer.load_state_dict(checkpoint["optimizer"])
+        scheduler.load_state_dict(checkpoint["scheduler"])
+        scaler.load_state_dict(checkpoint["scaler"])
+        step, n_ex, n_tok = checkpoint["step"], checkpoint["n_ex"], checkpoint["n_tok"]
+        train_time = checkpoint["train_time"]
+        train_log, val_history = checkpoint["train_log"], checkpoint["val_history"]
+        pd.DataFrame(train_log, columns=TRAIN_LOG_COLUMNS).to_csv(run_dir / "train_log.csv", index=False)
+        if val_history:
+            pd.DataFrame(val_history, columns=hist_cols).to_csv(run_dir / "val_history.csv", index=False)
+        random.setstate(checkpoint["python_rng"])
+        np.random.set_state(checkpoint["numpy_rng"])
+        torch.set_rng_state(checkpoint["torch_rng"].cpu())
+        if device.type == "cuda":
+            torch.cuda.set_rng_state_all([state.cpu() for state in checkpoint["cuda_rng"]])
     running, running_n = torch.zeros((), device=device), 0
     non_blocking = device.type == "cuda"
     warnings.filterwarnings("ignore", message="Detected call of `lr_scheduler.step\\(\\)` before")
@@ -617,6 +671,8 @@ def main(argv: Sequence[str] | None = None) -> dict:
         return np.expm1(out * target_std + target_mean)  # mse_log: invert the standardized log1p target
 
     def to_scores(out: np.ndarray) -> np.ndarray:
+        if args.loss == "gaussian":
+            return gaussian.capped_mean(out[:, 0], out[:, 1], cap)
         return distmod.mean_length(out, dist_edges) if args.loss == "dist" else out
 
     def prob_metrics(out: np.ndarray, y: np.ndarray, cens: np.ndarray, full: bool = False) -> dict:
@@ -625,6 +681,13 @@ def main(argv: Sequence[str] | None = None) -> dict:
             m = {"nll": distmod.censored_nll(out, y, dist_edges, cens), "crps": distmod.crps(out, y, dist_edges, cap, cens)}
             if full:
                 cov = distmod.coverage(out, y, dist_edges, cap, cens, level=[0.5, 0.9])
+                m.update(coverage_50=float(cov[0]), coverage_90=float(cov[1]))
+            return m
+        if args.loss == "gaussian":
+            mu, sigma = out[:, 0], out[:, 1]
+            m = {"nll": gaussian.nll(mu, sigma, y), "crps": float(gaussian.crps(mu, sigma, y, cap, cens).mean())}
+            if full:
+                cov = gaussian.coverage(mu, sigma, y, cap, cens, [0.5, 0.9])
                 m.update(coverage_50=float(cov[0]), coverage_90=float(cov[1]))
             return m
         if args.loss in POINT_LOSSES and (full or args.loss == "l1"):
@@ -655,7 +718,8 @@ def main(argv: Sequence[str] | None = None) -> dict:
 
     model.train()
     done = False
-    for epoch in range(args.epochs):
+    stopped_early = False
+    for epoch in range(start_epoch, args.epochs):
         if done:
             break
         sampler.set_epoch(epoch)
@@ -671,6 +735,8 @@ def main(argv: Sequence[str] | None = None) -> dict:
             with autocast_ctx(device, amp_dtype):
                 out = model(ids, attn)
             loss = loss_fn(out.float(), batch)  # losses accumulate in float32
+            if not torch.isfinite(loss):
+                raise RuntimeError(f"non-finite {args.loss} loss at step {step}")
             scaler.scale(loss).backward()
             scaler.unscale_(optimizer)
             torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
@@ -709,6 +775,26 @@ def main(argv: Sequence[str] | None = None) -> dict:
         synchronize(device)
         train_time += time.perf_counter() - t_seg
         pbar.close()
+        if step - epoch_step0 == steps_per_epoch:
+            if args.eval_every_epoch and (not val_history or val_history[-1]["step"] != step):
+                run_eval(step)
+            if checkpoint_path is not None:
+                checkpoint = {
+                    "args": vars(args), "steps_per_epoch": steps_per_epoch, "total_steps": total_steps,
+                    "device": device.type, "torch_version": str(torch.__version__), "epoch": epoch + 1,
+                    "step": step, "n_ex": n_ex, "n_tok": n_tok, "train_time": train_time,
+                    "train_log": train_log, "val_history": val_history, "model": model.state_dict(),
+                    "optimizer": optimizer.state_dict(), "scheduler": scheduler.state_dict(),
+                    "scaler": scaler.state_dict(), "python_rng": random.getstate(),
+                    "numpy_rng": np.random.get_state(), "torch_rng": torch.get_rng_state(),
+                    "cuda_rng": torch.cuda.get_rng_state_all() if device.type == "cuda" else None,
+                }
+                temp_checkpoint = checkpoint_path.with_name(checkpoint_path.name + ".tmp")
+                torch.save(checkpoint, temp_checkpoint)
+                os.replace(temp_checkpoint, checkpoint_path)
+            if on_epoch_complete is not None and on_epoch_complete(epoch + 1):
+                stopped_early = step < total_steps
+                break
 
     train_ex_s = n_ex / train_time if train_time > 0 else float("nan")
     print(f"[train] {step} steps, {n_ex} examples in {train_time:.1f}s: {train_ex_s:.1f} examples/s, "
@@ -717,18 +803,31 @@ def main(argv: Sequence[str] | None = None) -> dict:
     # ---- final predictions (end-of-training checkpoint, no test-set selection) -------------
     empty_cache(device)
     pred_kw = dict(postprocess=postprocess, out_dim=out_dim, progress=progress)
-    val_out, _ = predict(model, val_ds, collator, device, amp_dtype, eval_bs, desc="val", **pred_kw)
-    test_out, infer_ex_s = predict(model, test_ds, collator, device, amp_dtype, eval_bs, desc="test", **pred_kw)
-    record_val(step, val_out[mon_pos], verbose=False)
+    val_out, val_infer_ex_s = predict(model, val_ds, collator, device, amp_dtype, eval_bs, desc="val", **pred_kw)
+    if args.validation_only:
+        test_out = np.empty((0, out_dim), dtype=np.float64) if out_dim else np.empty(0, dtype=np.float64)
+        infer_ex_s = val_infer_ex_s
+    else:
+        test_out, infer_ex_s = predict(model, test_ds, collator, device, amp_dtype, eval_bs, desc="test", **pred_kw)
+    if not val_history or val_history[-1]["step"] != step:
+        record_val(step, val_out[mon_pos], verbose=False)
 
     def prediction_columns(out: np.ndarray, df: pd.DataFrame, cens: np.ndarray) -> tuple[np.ndarray, dict]:
         """score plus the extra prediction-file columns of the distribution and point heads."""
         scores = to_scores(out)
-        if args.loss != "dist" and args.loss not in POINT_LOSSES:
+        if args.loss not in ("dist", "gaussian") and args.loss not in POINT_LOSSES:
             return scores, {}
         extra = {"prompt_hash": df["prompt_hash"].to_numpy()} if "prompt_hash" in df.columns else {}
         extra["censored"] = cens
-        if args.loss == "dist":
+        if args.loss == "gaussian":
+            extra["pred_mean"] = out[:, 0]
+            extra["pred_sigma"] = out[:, 1]
+            extra["pred_capped_mean"] = scores
+            q = gaussian.quantiles(out[:, 0], out[:, 1], list(distmod.DEFAULT_QUANTILES.values()))
+            extra.update({name: q[:, j] for j, name in enumerate(distmod.DEFAULT_QUANTILES)})
+            if "sample_idx" in df.columns:
+                extra["sample_idx"] = df["sample_idx"].to_numpy()
+        elif args.loss == "dist":
             Q = distmod.quantiles(out, dist_edges, list(distmod.DEFAULT_QUANTILES.values()))
             extra["pred_mean"] = scores
             extra.update({name: Q[:, j] for j, name in enumerate(distmod.DEFAULT_QUANTILES)})
@@ -739,17 +838,20 @@ def main(argv: Sequence[str] | None = None) -> dict:
     val_scores, val_extra = prediction_columns(val_out, df_val, cens_val)
     test_scores, test_extra = prediction_columns(test_out, df_test, cens_test)
     write_predictions(df_val, val_scores, run_dir / "val.parquet", val_extra)
-    write_predictions(df_test, test_scores, run_dir / "test.parquet", test_extra)
+    if not args.validation_only:
+        write_predictions(df_test, test_scores, run_dir / "test.parquet", test_extra)
     if args.loss == "dist":
         np.save(run_dir / "val_probs.npy", val_out.astype(np.float32))
-        np.save(run_dir / "test_probs.npy", test_out.astype(np.float32))
+        if not args.validation_only:
+            np.save(run_dir / "test_probs.npy", test_out.astype(np.float32))
     val_met = _within_model_metrics(val_ds.resp_len, val_scores, val_ds.group)
     test_met = _within_model_metrics(test_ds.resp_len, test_scores, test_ds.group)
     val_pm = prob_metrics(val_out, val_ds.resp_len.astype(np.float64), cens_val, full=True)
-    test_pm = prob_metrics(test_out, test_ds.resp_len.astype(np.float64), cens_test, full=True)
+    test_pm = {} if args.validation_only else prob_metrics(test_out, test_ds.resp_len.astype(np.float64), cens_test, full=True)
     bench = bench_single_request(model, test_ds if len(test_ds) else val_ds, device, amp_dtype, n=args.bench_bs1, seed=args.data_seed)
     print(f"[train] val  tau_b={val_met['kendall_tau_b']:.4f} wacc={val_met['weighted_pairwise_acc']:.4f} (n={val_met['n']})")
-    print(f"[train] test tau_b={test_met['kendall_tau_b']:.4f} wacc={test_met['weighted_pairwise_acc']:.4f} (n={test_met['n']})")
+    if not args.validation_only:
+        print(f"[train] test tau_b={test_met['kendall_tau_b']:.4f} wacc={test_met['weighted_pairwise_acc']:.4f} (n={test_met['n']})")
     for name, pm in (("val ", val_pm), ("test", test_pm)):
         if pm:
             print(f"[train] {name} " + " ".join(f"{k}={v:.4f}" for k, v in pm.items()) + f" (over all rows, CRPS on [1, {cap:g}])")
@@ -760,15 +862,20 @@ def main(argv: Sequence[str] | None = None) -> dict:
         torch.save({"state_dict": model.state_dict(), "n_outputs": n_outputs, "pooling": args.pooling,
                     "encoder": args.encoder, "loss": args.loss, "cap": cap,
                     "dist_edges": None if dist_edges is None else dist_edges.tolist(), "l1_scale": l1_scale,
-                    "target_log1p_mean": target_mean, "target_log1p_std": target_std}, run_dir / "model.pt")
+                    "target_log1p_mean": target_mean, "target_log1p_std": target_std,
+                    "dropout": args.dropout, "max_len": args.max_len, "condition_on_model": args.condition_on_model,
+                    "models": models, "encoder_revision": encoder_revision, "gaussian_scale": gaussian_scale,
+                    "gaussian_sigma_floor": args.gaussian_sigma_floor}, run_dir / "model.pt")
 
     import transformers
+    from importlib.metadata import version
 
     meta = {
         "method": "length_ranker",
         "run_name": run_name,
         "loss": args.loss,
         "models": models,
+        "encoder_revision": encoder_revision,
         "args": vars(args),
         "train_time_s": round(train_time, 3),
         "total_time_s": round(time.perf_counter() - t_start, 3),
@@ -781,6 +888,7 @@ def main(argv: Sequence[str] | None = None) -> dict:
         **bench,
         "steps": step,
         "steps_per_epoch": steps_per_epoch,
+        "stopped_early": stopped_early,
         "warmup_steps": warmup_steps,
         "eval_batch_size": eval_bs,
         "batch_by_model": batch_by_model,
@@ -799,20 +907,26 @@ def main(argv: Sequence[str] | None = None) -> dict:
         "cap": cap,
         "n_bins": None if dist_edges is None else len(dist_edges),
         "dist_edges": None if dist_edges is None else [float(e) for e in dist_edges],
+        "gaussian_scale": gaussian_scale if args.loss == "gaussian" else None,
+        "gaussian_sigma_floor": args.gaussian_sigma_floor if args.loss == "gaussian" else None,
+        "gaussian_nll": "log(sigma) + 0.5*((y-mean)/sigma)^2; no constant; uncensored" if args.loss == "gaussian" else None,
         "dist_score": "predicted mean length (geometric bin midpoints; overflow bin at the cap, a lower bound)"
         if args.loss == "dist" else None,
         "l1_scale": l1_scale if args.loss == "l1" else None,
         "pred_len": {"l1": "score * l1_scale (tokens)",
                      "mse_log": "expm1(score * target_log1p_std + target_log1p_mean) (tokens)"}.get(args.loss),
         "head_bias_init": "prior" if bias_init else "zero",
-        "censoring": "censored column OR resp_len >= cap" if "censored" in df_train.columns else "resp_len >= cap",
-        "censored_share": {"train": float(cens_train.mean()), "val": float(cens_val.mean()), "test": float(cens_test.mean())},
+        "censoring": ("uncensored Gaussian likelihood; cap flags used only for evaluation" if args.loss == "gaussian"
+                      else ("censored column OR resp_len >= cap" if "censored" in df_train.columns else "resp_len >= cap")),
+        "censored_share": {"train": float(cens_train.mean()), "val": float(cens_val.mean()),
+                           "test": float(cens_test.mean()) if len(cens_test) else None},
         "val_dist_metrics": val_pm or None,
         "test_dist_metrics": test_pm or None,
         "val_metrics": val_met,
         "test_metrics": test_met,
         "metric_aggregation": "within-model metrics, count-weighted mean over models",
-        "versions": {"python": sys.version.split()[0], "torch": torch.__version__, "transformers": transformers.__version__},
+        "versions": {"python": sys.version.split()[0], "torch": torch.__version__, "transformers": transformers.__version__,
+                     **{pkg: version(pkg) for pkg in ("numpy", "pandas", "pyarrow", "scipy", "scikit-learn")}},
     }
     with open(run_dir / "meta.json", "w") as f:
         json.dump(meta, f, indent=2, default=str)

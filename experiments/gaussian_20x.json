@@ -1,0 +1,20 @@
+{
+  "arm": "arm_20x",
+  "encoder": "distilbert-base-uncased",
+  "pooling": "mean",
+  "dropout": 0.1,
+  "max_len": 512,
+  "batch_size": 32,
+  "learning_rate": 0.00003,
+  "weight_decay": 0.01,
+  "warmup_frac": 0.06,
+  "grad_clip": 1.0,
+  "epochs": 1,
+  "seed": 0,
+  "precision": "auto",
+  "gpu": "T4",
+  "cap": 2048,
+  "sigma_floor": 0.001,
+  "max_steps": null,
+  "eval_every_steps": null
+}

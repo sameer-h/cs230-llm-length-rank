@@ -42,6 +42,9 @@ def run_train(env, loss, run_name, *extra):
 
 def expected_columns(loss=None):
     """Base schema; distribution and point heads append their extra columns."""
+    if loss == "gaussian":
+        return PRED_COLUMNS + ["prompt_hash", "censored", "pred_mean", "pred_sigma", "pred_capped_mean",
+                               *D.DEFAULT_QUANTILES]
     if loss == "dist":
         return PRED_COLUMNS + ["prompt_hash", "censored"] + train.DIST_PRED_COLUMNS
     if loss in train.POINT_LOSSES:
@@ -99,7 +102,7 @@ def test_train_end_to_end_writes_schema(env, loss):
     if loss == "mse_log":
         expected = np.expm1(pred["score"] * meta["target_log1p_std"] + meta["target_log1p_mean"])
         np.testing.assert_allclose(pred["pred_len"], expected, rtol=1e-10)
-    if loss in train.POINT_LOSSES or loss == "dist":
+    if loss in train.POINT_LOSSES or loss in ("dist", "gaussian"):
         assert set(meta["test_dist_metrics"]) >= {"crps"} and meta["test_dist_metrics"]["crps"] > 0
 
 

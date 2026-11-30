@@ -37,8 +37,10 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 from scipy.stats import kendalltau
+from scipy.special import ndtr
 
 from lenrank import dist as D
+from lenrank import gaussian as G
 from lenrank.evaluate import DISPLAY as _BASE_DISPLAY
 from lenrank.evaluate import PALETTE
 
@@ -49,7 +51,8 @@ DISPLAY = {
 }
 METRIC_COLUMNS = ["run", "method", "kind", "n", "n_prompts", "responses_per_prompt", "censored_share",
                   "crps", "crps_se", "mae", "coverage_90", "coverage_50", "nll", "kendall_tau_b",
-                  "kendall_tau_b_median", "mean_pred", "mean_obs_capped"]
+                  "kendall_tau_b_median", "mean_pred", "mean_obs_capped", "negative_length_probability",
+                  "nll_convention"]
 DEFAULT_LEVELS = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]
 
 
@@ -124,7 +127,8 @@ def load_run(preds_dir: Path, run: str, split: str, data_dir: Path | None, model
     df = df[keep].reset_index(drop=True)
     probs = None if probs is None else probs[keep]
 
-    kind = "dist" if probs is not None else ("point" if "pred_len" in df.columns else "rank")
+    kind = "dist" if probs is not None else ("gaussian" if {"pred_mean", "pred_sigma"} <= set(df.columns)
+                                             else ("point" if "pred_len" in df.columns else "rank"))
     edges = None
     if kind == "dist":
         run_cap = float(meta.get("cap", cap))
@@ -235,6 +239,18 @@ def evaluate_run(r: dict, cap: float, levels: list[float]) -> tuple[dict, np.nda
                    mae=D.crps(median, y, None, cap, cens), coverage_50=float(cov[0]), coverage_90=float(cov[1]),
                    nll=D.censored_nll(P, y, e, cens), mean_pred=float(D.mean_length(P, e).mean()),
                    kendall_tau_b_median=per_prompt_tau(codes, y_eff, median))
+    elif kind == "gaussian":
+        mu = df["pred_mean"].to_numpy(np.float64)
+        sigma = df["pred_sigma"].to_numpy(np.float64)
+        per_row = G.crps(mu, sigma, y, cap, cens)
+        cov = G.coverage(mu, sigma, y, cap, cens, [0.5, 0.9])
+        curve = G.coverage(mu, sigma, y, cap, cens, levels)
+        row.update(crps=float(per_row.mean()), crps_se=clustered_se(codes, per_row),
+                   mae=D.crps(mu, y, None, cap, cens), coverage_50=float(cov[0]), coverage_90=float(cov[1]),
+                   nll=G.nll(mu, sigma, y), nll_convention="uncensored Gaussian density, no constant",
+                   mean_pred=float(G.capped_mean(mu, sigma, cap).mean()),
+                   negative_length_probability=float(ndtr(-mu / sigma).mean()),
+                   kendall_tau_b_median=per_prompt_tau(codes, y_eff, mu))
     elif kind == "point":
         yhat = df["pred_len"].to_numpy(np.float64)
         per_row = D.crps(yhat, y, None, cap, cens, reduction="none")
@@ -262,7 +278,7 @@ def latex_rows(metrics: pd.DataFrame) -> str:
         return "--" if not np.isfinite(v) else format(scale * v, spec)
 
     lines = ["% columns: method & CRPS (tokens) & 90\\% coverage (\\%) & 50\\% coverage (\\%) "
-             "& NLL (nats, binned) & Kendall $\\tau_b$"]
+             "& NLL (different conventions are not comparable) & Kendall $\\tau_b$"]
     for _, m in metrics.iterrows():
         cells = [_tex_escape(str(m["method"])), fmt(m["crps"], ".1f"), fmt(m["coverage_90"], ".1f", 100),
                  fmt(m["coverage_50"], ".1f", 100), fmt(m["nll"], ".3f"), fmt(m["kendall_tau_b"], ".3f")]
