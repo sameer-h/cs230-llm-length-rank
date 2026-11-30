@@ -41,7 +41,9 @@ def write_runs(root, n_prompts=40, k=20, seed=0):
             run = root / f"{head}-1x-s{s}"
             run.mkdir(parents=True)
             frame.to_parquet(run / "test.parquet", index=False)
-            (run / "meta.json").write_text(json.dumps({"loss": head, "cap": CAP, "n_bins": N_BINS}))
+            # as lenrank.train writes it: only the distribution head records its bin count
+            (run / "meta.json").write_text(json.dumps({"loss": head, "cap": CAP, "n_bins": N_BINS if head == "dist" else None,
+                                                       "args": {"cap": CAP, "n_bins": N_BINS}}))
             if head == "dist":
                 np.save(run / "test_probs.npy", probs[pid].astype(np.float32))
     return {"dist_1x": "dist-1x", "l1_1x": "l1-1x", "gaussian_1x": "gaussian-1x", "tie_20x": "tie-1x",
