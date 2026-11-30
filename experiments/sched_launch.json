@@ -1,5 +1,5 @@
 {
-  "study": "sched-v0",
+  "study": "sched-v0b",
   "runs": {
     "dist_1x": "arms-v1/dist-1x",
     "l1_1x": "arms-v1/l1-1x",
