@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -70,6 +71,8 @@ def test_train_end_to_end_writes_schema(env, loss):
     res = run_train(env, loss, f"e2e_{loss}", "--lr", "1e-3", "--max_steps", "30", "--eval_every_steps", "15",
                     "--max_eval", "50")
     run_dir = res["run_dir"]
+    if loss != "gaussian":
+        assert not (Path(run_dir) / "epochs").exists()
     val_df = pd.read_parquet(f"{env['data']}/val.parquet")
     test_df = pd.read_parquet(f"{env['data']}/test.parquet")
     check_pred_file(f"{run_dir}/val.parquet", val_df, loss)  # full val, not the monitoring subset

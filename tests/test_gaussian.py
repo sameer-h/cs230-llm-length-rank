@@ -1,4 +1,6 @@
 """Gaussian objective, evaluation and validation-only checkpoint behavior."""
+import shutil
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -43,6 +45,18 @@ def test_gaussian_metrics_match_scipy():
         expected += quad(lambda x: (norm.cdf(x, mu[i], sigma[i]) - 1) ** 2, y[i], 50)[0]
         assert got[i] == pytest.approx(expected, abs=1e-4)
     assert gaussian.coverage(mu, sigma, [5, 50], 50, [False, True], [0.9]).shape == (1,)
+
+
+def test_epoch_model_never_replaces_different_weights(tmp_path):
+    path = tmp_path / "epoch-0001" / "model.pt"
+    payload = {"epoch": 1, "step": 5, "state_dict": {"weight": torch.tensor([1.0])}}
+    train.save_epoch_model(path, payload)
+    original = path.read_bytes()
+    train.save_epoch_model(path, payload)
+    assert path.read_bytes() == original
+    with pytest.raises(FileExistsError, match="differs from existing snapshot"):
+        train.save_epoch_model(path, {**payload, "state_dict": {"weight": torch.tensor([2.0])}})
+    assert path.read_bytes() == original
 
 
 def test_cap_counts_distinguish_early_censoring():
@@ -126,6 +140,9 @@ def test_epoch_callback_only_after_complete_epochs(tmp_path, max_steps, expected
 
     def on_epoch(epoch):
         log = pd.read_csv(run / "train_log.csv")
+        model = torch.load(run / "epochs" / f"epoch-{epoch:04d}" / "model.pt",
+                           map_location="cpu", weights_only=True)
+        assert model["epoch"] == epoch and model["step"] == epoch * 5
         observed.append((epoch, log["epoch"].iloc[-1]))
 
     argv = ["--data_dir", str(data), "--encoder", str(enc), "--loss", "gaussian",
@@ -136,6 +153,10 @@ def test_epoch_callback_only_after_complete_epochs(tmp_path, max_steps, expected
         argv += ["--max_steps", str(max_steps)]
     train.main(argv, on_epoch_complete=on_epoch)
     assert observed == [(epoch, epoch) for epoch in expected]
+    assert sorted(p.name for p in (run / "epochs").iterdir()) == [
+        f"epoch-{epoch:04d}" for epoch in expected
+    ]
+    assert not (run / "model.pt").exists()
 
 
 def test_epoch_checkpoint_resume_matches_uninterrupted_run(tmp_path):
@@ -155,16 +176,36 @@ def test_epoch_checkpoint_resume_matches_uninterrupted_run(tmp_path):
     checkpoint = run / "training_checkpoint.pt"
     def interrupt(epoch):
         if epoch == 1:
+            assert (run / "epochs" / "epoch-0001" / "model.pt").is_file()
+            assert torch.load(checkpoint, map_location="cpu", weights_only=False)["epoch"] == 1
             raise RuntimeError("simulated interruption")
     with pytest.raises(RuntimeError, match="simulated interruption"):
         train.main(args, checkpoint_path=checkpoint, on_epoch_complete=interrupt)
     assert checkpoint.is_file()
+    epoch1 = run / "epochs" / "epoch-0001" / "model.pt"
+    original_epoch1 = epoch1.read_bytes()
     assert not (run / "model.pt").exists()
     assert pd.read_csv(run / "val_history.csv")["step"].tolist() == [5]
     with pytest.raises(ValueError, match="incompatible"):
         train.main(args + ["--lr", "0.001"], checkpoint_path=checkpoint, resume=True)
+
+    baseline_epoch2 = tmp_path / "preds" / "baseline" / "epochs" / "epoch-0002" / "model.pt"
+    replay_epoch2 = run / "epochs" / "epoch-0002" / "model.pt"
+    replay_epoch2.parent.mkdir(parents=True)
+    conflicting = torch.load(baseline_epoch2, map_location="cpu", weights_only=True)
+    conflicting["epoch"] = 99
+    torch.save(conflicting, replay_epoch2)
+    conflict_bytes = replay_epoch2.read_bytes()
+    with pytest.raises(FileExistsError, match="differs from existing snapshot"):
+        train.main(args, checkpoint_path=checkpoint, resume=True)
+    assert replay_epoch2.read_bytes() == conflict_bytes
+    assert torch.load(checkpoint, map_location="cpu", weights_only=False)["epoch"] == 1
+    shutil.copyfile(baseline_epoch2, replay_epoch2)
+    replay_bytes = replay_epoch2.read_bytes()
     result = train.main(args, checkpoint_path=checkpoint, resume=True)
     assert result["meta"]["steps"] == 15
+    assert epoch1.read_bytes() == original_epoch1 and replay_epoch2.read_bytes() == replay_bytes
+    assert sorted(p.name for p in (run / "epochs").iterdir()) == ["epoch-0001", "epoch-0002", "epoch-0003"]
     expected = pd.read_parquet(f"{baseline['run_dir']}/val.parquet")
     actual = pd.read_parquet(run / "val.parquet")
     np.testing.assert_array_equal(actual["pred_mean"], expected["pred_mean"])
@@ -177,4 +218,9 @@ def test_epoch_checkpoint_resume_matches_uninterrupted_run(tmp_path):
                          on_epoch_complete=lambda epoch: epoch == 1)
     assert stopped["meta"]["steps"] == 5 and stopped["meta"]["stopped_early"]
     assert (tmp_path / "preds" / "early" / "model.pt").is_file()
+    early_snapshot = tmp_path / "preds" / "early" / "epochs" / "epoch-0001"
+    early_pred = pd.read_parquet(predict_split(early_snapshot, data, "val", device="cpu"))
+    early_final = pd.read_parquet(tmp_path / "preds" / "early" / "val.parquet")
+    np.testing.assert_array_equal(early_pred["pred_mean"], early_final["pred_mean"])
+    np.testing.assert_array_equal(early_pred["pred_sigma"], early_final["pred_sigma"])
     assert pd.read_csv(tmp_path / "preds" / "early" / "val_history.csv")["step"].tolist() == [5]

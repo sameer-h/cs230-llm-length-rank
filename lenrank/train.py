@@ -45,6 +45,7 @@ import math
 import platform
 import random
 import sys
+import tempfile
 import time
 import warnings
 from collections import OrderedDict
@@ -424,6 +425,33 @@ def write_predictions(df: pd.DataFrame, scores: np.ndarray, path: Path, extra: d
     out.to_parquet(path, index=False)
 
 
+def save_epoch_model(path: Path, payload: dict) -> None:
+    """Publish an epoch model without replacing an existing, different snapshot."""
+    def verify_existing() -> None:
+        existing = torch.load(path, map_location="cpu", weights_only=True)
+        if (existing.keys() != payload.keys()
+                or any(existing[key] != payload[key] for key in payload if key != "state_dict")
+                or existing["state_dict"].keys() != payload["state_dict"].keys()
+                or any(not torch.equal(existing["state_dict"][key], value.detach().cpu())
+                       for key, value in payload["state_dict"].items())):
+            raise FileExistsError(f"epoch model differs from existing snapshot: {path}")
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists():
+        verify_existing()
+        return
+    fd, temp_name = tempfile.mkstemp(prefix="model-", suffix=".tmp", dir=path.parent)
+    os.close(fd)
+    try:
+        torch.save(payload, temp_name)
+        try:
+            os.link(temp_name, path)
+        except FileExistsError:
+            verify_existing()
+    finally:
+        os.unlink(temp_name)
+
+
 # --------------------------------------------------------------------------------------
 # CLI
 # --------------------------------------------------------------------------------------
@@ -615,6 +643,15 @@ def main(argv: Sequence[str] | None = None, on_epoch_complete: Callable[[int], b
                            gaussian_scale=gaussian_scale, sigma_floor=args.gaussian_sigma_floor)
     precision_name = {None: "fp32", torch.bfloat16: "bf16", torch.float16: "fp16+GradScaler"}[amp_dtype]
 
+    def model_payload() -> dict:
+        return {"state_dict": model.state_dict(), "n_outputs": n_outputs, "pooling": args.pooling,
+                "encoder": args.encoder, "loss": args.loss, "cap": cap,
+                "dist_edges": None if dist_edges is None else dist_edges.tolist(), "l1_scale": l1_scale,
+                "target_log1p_mean": target_mean, "target_log1p_std": target_std,
+                "dropout": args.dropout, "max_len": args.max_len, "condition_on_model": args.condition_on_model,
+                "models": models, "encoder_revision": encoder_revision, "gaussian_scale": gaussian_scale,
+                "gaussian_sigma_floor": args.gaussian_sigma_floor}
+
     counts = df_train["model"].value_counts()
     print(f"[train] run={run_name} loss={args.loss} device={device.type} precision={precision_name}")
     print(f"[train] encoder={args.encoder} params={n_params / 1e6:.2f}M max_len={args.max_len} pooling={args.pooling}")
@@ -778,6 +815,9 @@ def main(argv: Sequence[str] | None = None, on_epoch_complete: Callable[[int], b
         if step - epoch_step0 == steps_per_epoch:
             if args.eval_every_epoch and (not val_history or val_history[-1]["step"] != step):
                 run_eval(step)
+            if args.loss == "gaussian":
+                save_epoch_model(run_dir / "epochs" / f"epoch-{epoch + 1:04d}" / "model.pt",
+                                 {**model_payload(), "epoch": epoch + 1, "step": step})
             if checkpoint_path is not None:
                 checkpoint = {
                     "args": vars(args), "steps_per_epoch": steps_per_epoch, "total_steps": total_steps,
@@ -859,13 +899,7 @@ def main(argv: Sequence[str] | None = None, on_epoch_complete: Callable[[int], b
           + (f"; single request median {bench['infer_ms_per_request_bs1']:.2f} ms" if bench else ""))
 
     if args.save_model:
-        torch.save({"state_dict": model.state_dict(), "n_outputs": n_outputs, "pooling": args.pooling,
-                    "encoder": args.encoder, "loss": args.loss, "cap": cap,
-                    "dist_edges": None if dist_edges is None else dist_edges.tolist(), "l1_scale": l1_scale,
-                    "target_log1p_mean": target_mean, "target_log1p_std": target_std,
-                    "dropout": args.dropout, "max_len": args.max_len, "condition_on_model": args.condition_on_model,
-                    "models": models, "encoder_revision": encoder_revision, "gaussian_scale": gaussian_scale,
-                    "gaussian_sigma_floor": args.gaussian_sigma_floor}, run_dir / "model.pt")
+        torch.save(model_payload(), run_dir / "model.pt")
 
     import transformers
     from importlib.metadata import version

@@ -234,6 +234,26 @@ and commits a recoverable model, optimizer, scheduler, scaler, random-state and 
 The comparison also plots validation NLL by epoch. Automatic test evaluation is for a
 preselected configuration, not for selecting hyperparameters on the test set.
 
+All new Gaussian runs, including local runs without `--save_model`, retain an
+inference-ready model after each completed epoch at `epochs/epoch-0001/model.pt`,
+`epochs/epoch-0002/model.pt`, and so on. These files are separate from the latest
+resumable `training_checkpoint.pt`; `--save_model` still controls the final `model.pt`.
+Partial epochs are not saved as completed epochs. Each retained model adds approximately
+one model's weight size to storage. Existing runs do not acquire earlier epoch models.
+
+For example, retrieve one model and use it for validation inference:
+
+```bash
+mkdir -p local-run/epochs/epoch-0005
+modal volume get lenrank-qwen-data gaussian_runs/RUN_ID/epochs/epoch-0005/model.pt local-run/epochs/epoch-0005/model.pt
+python -m lenrank.predict_gaussian --run_dir local-run/epochs/epoch-0005 --data_dir data/qwen/arm_1x --split val
+```
+
+Use the matching arm data and select epochs using validation, not test. Inference refuses
+to overwrite existing prediction files. On resume, an existing epoch model is reused only
+if its metadata and weights match the replay; a conflicting snapshot is left untouched
+and reported as an error.
+
 To stop at the next epoch boundary and evaluate that checkpoint, request a graceful stop
 for each run separately:
 
