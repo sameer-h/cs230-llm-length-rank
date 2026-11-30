@@ -48,6 +48,9 @@ def expected_columns(loss=None):
                                *D.DEFAULT_QUANTILES]
     if loss == "dist":
         return PRED_COLUMNS + ["prompt_hash", "censored"] + train.DIST_PRED_COLUMNS
+    if loss == "tie":
+        return PRED_COLUMNS + ["prompt_hash", "censored", "pred_logt_mu", "pred_logt_sigma", "pred_mean",
+                               *D.DEFAULT_QUANTILES]
     if loss in train.POINT_LOSSES:
         return PRED_COLUMNS + ["prompt_hash", "censored", "pred_len"]
     return PRED_COLUMNS
@@ -105,7 +108,7 @@ def test_train_end_to_end_writes_schema(env, loss):
     if loss == "mse_log":
         expected = np.expm1(pred["score"] * meta["target_log1p_std"] + meta["target_log1p_mean"])
         np.testing.assert_allclose(pred["pred_len"], expected, rtol=1e-10)
-    if loss in train.POINT_LOSSES or loss in ("dist", "gaussian"):
+    if loss in train.POINT_LOSSES or loss in ("dist", "gaussian", "tie"):
         assert set(meta["test_dist_metrics"]) >= {"crps"} and meta["test_dist_metrics"]["crps"] > 0
 
 
@@ -255,3 +258,61 @@ def test_baselines_train_cap_matches_train_py_subset(env):
                           "--max_train", "100", "--name_suffix", "_cap100"])
     assert res["prompt_len_lr"]["n_train_per_model"] == {"model-a": 100, "model-b": 100}
     assert (pd.read_parquet(f"{out}/prompt_len_lr_cap100/test.parquet")["score"].notna()).all()
+
+
+# ----------------------------------------------------------------------------- epoch selection
+
+
+@pytest.mark.parametrize("loss", ["dist", "gaussian", "l1"])
+def test_select_best_writes_predictions_from_the_best_validation_epoch(env, loss):
+    res = run_train(env, loss, f"best_{loss}", "--lr", "3e-3", "--epochs", "4", "--select_best", "val_crps",
+                    "--save_model")
+    run_dir, meta = res["run_dir"], res["meta"]
+    hist = pd.read_csv(f"{run_dir}/val_history.csv")
+    steps = meta["steps_per_epoch"]
+    assert hist["step"].tolist() == [steps * (k + 1) for k in range(4)]  # one row per epoch, none added at the end
+    sel = meta["selection"]
+    best = int(hist["val_crps"].to_numpy().argmin())
+    assert sel["criterion"] == "val_crps" and sel["selected_epoch"] == best + 1 and sel["selected_step"] == steps * (best + 1)
+    assert sel["val_crps"] == pytest.approx(hist["val_crps"].iloc[best]) and sel["epochs_run"] == 4
+    # The reported validation metrics and the saved weights are those of the selected epoch.
+    assert meta["val_dist_metrics"]["crps"] == pytest.approx(sel["val_crps"], rel=1e-6)
+    state = torch.load(f"{run_dir}/model.pt", weights_only=True)["state_dict"]
+    assert all(torch.isfinite(v).all() for v in state.values() if v.is_floating_point())
+    if loss == "gaussian":  # the final model is the selected epoch's snapshot
+        snap = torch.load(f"{run_dir}/epochs/epoch-{best + 1:04d}/model.pt", weights_only=True)["state_dict"]
+        assert all(torch.equal(state[k], snap[k]) for k in state)
+
+
+def test_select_best_differs_from_the_last_epoch_when_validation_gets_worse(env):
+    # A large learning rate on a tiny training set overfits within a few epochs.
+    common = ("--lr", "1e-2", "--epochs", "6", "--max_train", "40", "--batch_size", "8", "--seed", "1")
+    last = run_train(env, "gaussian", "sel_last", *common, "--eval_every_epoch")
+    best = run_train(env, "gaussian", "sel_best", *common, "--select_best", "val_crps")
+    hist = pd.read_csv(f"{best['run_dir']}/val_history.csv")
+    pd.testing.assert_frame_equal(hist, pd.read_csv(f"{last['run_dir']}/val_history.csv"))  # same training trajectory
+    assert last["meta"]["selection"] is None
+    assert best["meta"]["val_dist_metrics"]["crps"] == pytest.approx(hist["val_crps"].min(), rel=1e-6)
+    assert last["meta"]["val_dist_metrics"]["crps"] == pytest.approx(hist["val_crps"].iloc[-1], rel=1e-6)
+    if hist["val_crps"].idxmin() != len(hist) - 1:
+        a = pd.read_parquet(f"{best['run_dir']}/test.parquet")["score"]
+        b = pd.read_parquet(f"{last['run_dir']}/test.parquet")["score"]
+        assert not np.allclose(a, b)
+
+
+def test_patience_stops_early_and_keeps_the_best_epoch(env):
+    res = run_train(env, "gaussian", "patience", "--lr", "1e-2", "--epochs", "12", "--max_train", "40",
+                    "--batch_size", "8", "--seed", "1", "--select_best", "val_crps", "--patience", "2")
+    hist = pd.read_csv(f"{res['run_dir']}/val_history.csv")
+    sel = res["meta"]["selection"]
+    best = int(hist["val_crps"].to_numpy().argmin())
+    assert sel["selected_epoch"] == best + 1
+    if len(hist) < 12:  # stopped early: exactly `patience` epochs after the best one
+        assert res["meta"]["stopped_early"] and len(hist) == best + 1 + 2 and sel["epochs_run"] == len(hist)
+
+
+def test_select_best_rejects_heads_without_validation_crps(env):
+    with pytest.raises(SystemExit, match="val_crps"):
+        run_train(env, "listmle", "sel_bad", "--select_best", "val_crps")
+    with pytest.raises(SystemExit, match="patience"):
+        run_train(env, "dist", "sel_bad2", "--patience", "2")

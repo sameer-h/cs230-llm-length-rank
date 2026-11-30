@@ -1,0 +1,22 @@
+# Submits the arm study to Modal whenever experiments/arms_launch.json changes on this branch.
+# Needs the repository secrets MODAL_TOKEN_ID and MODAL_TOKEN_SECRET. The job only submits a
+# detached Modal app and exits; progress is in /data/arm_studies/<study>/status.json on the Volume.
+name: modal-arms-study
+on:
+  push:
+    branches: [arms-study]
+    paths: [experiments/arms_launch.json]
+jobs:
+  launch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install -r requirements-modal.txt
+      - run: python -m scripts.modal_arms_study --request experiments/arms_launch.json
+        env:
+          MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+          MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
