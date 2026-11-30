@@ -565,8 +565,14 @@ def check_stage_config(out_dir: Path, stage: Stage, settings: dict, args) -> dic
     sdir = out_dir / stage.name
     sdir.mkdir(parents=True, exist_ok=True)
     path = sdir / STAGE_CONFIG
+    saved = None
     if path.exists():
-        old = json.loads(path.read_text()).get("settings", {})
+        try:
+            saved = json.loads(path.read_text())
+        except ValueError:  # another worker's write caught half way on a shared volume; written again below
+            saved = None
+    if saved is not None:
+        old = saved.get("settings", {})
         diffs = {k: (old.get(k), v) for k, v in settings.items() if old.get(k) != v}
         if diffs:
             raise SystemExit(f"[gen] {sdir} holds output made with different settings {diffs} (saved, current); "
@@ -580,8 +586,18 @@ def check_stage_config(out_dir: Path, stage: Stage, settings: dict, args) -> dic
         "settings": settings, "settings_hash": _settings_hash(settings),
         "model": args.model, "max_model_len": args.max_model_len, "updated_utc": _utc_now(),
     }
+    same = lambda c: {k: v for k, v in c.items() if k != "updated_utc"}
+    if saved is not None and same(saved) == same(cfg):
+        return saved  # parallel workers share this file; only the first writer touches it
     _write_json_atomic(cfg, path)
     return cfg
+
+
+def write_stage_configs(args) -> list[dict]:
+    """Write the stage settings files for args.stage without generating, so parallel workers only read them."""
+    out_dir = Path(args.out_dir).expanduser()
+    return [check_stage_config(out_dir, STAGES[name], stage_settings(STAGES[name], args), args)
+            for name in expand_stages(args.stage)]
 
 
 def _append_csv(row: dict, path: Path) -> None:
