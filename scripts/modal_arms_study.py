@@ -6,6 +6,8 @@ the selected weights once on the shared test set and then compares arms and head
 lenrank.arms_study. Everything lives on the lenrank-qwen-data Volume:
 
     /data/arm_runs/<study>/<head>-<arm>-s<seed>/   predictions, logs, eval_val/, eval_test/, status.json
+                                                   (a run trains on the container's disk and is copied
+                                                   here when it finishes, without per-epoch snapshots)
     /data/arm_studies/<study>/status.json          progress of the whole study
     /data/arm_studies/<study>/analysis/            per_run.csv, summary.md, pairwise.csv, ...
 
@@ -27,6 +29,7 @@ import hashlib
 import json
 import shutil
 import subprocess
+import tempfile
 import traceback
 from datetime import datetime, timezone
 from pathlib import Path
@@ -156,13 +159,25 @@ def run_remote(spec: dict, study: str, arms_name: str, source: dict) -> dict:
     _write_json(run_dir / "spec.json", spec)
     _write_json(run_dir / "provenance.json", {"source": source, "arms_name": arms_name,
                                               "arm_sha256": report["output_sha256"][spec["arm"]]})
-    _write_json(status_path, {"state": "running", "started_utc": _now()})
+    running = {"state": "running", "started_utc": _now()}
+    _write_json(status_path, running)
     volume.commit()
+    scratch = Path(tempfile.mkdtemp(prefix="arm-run-"))
+
+    def publish_progress(epoch: int) -> bool:
+        for log in ("train_log.csv", "val_history.csv"):
+            if (scratch / name / log).exists():
+                shutil.copy2(scratch / name / log, run_dir / log)
+        _write_json(status_path, {**running, "completed_epochs": epoch})
+        volume.commit()
+        return False  # never asks training to stop
+
     try:
-        result = train.main(train_argv(spec, arms_dir / spec["arm"], runs_dir))
+        result = train.main(train_argv(spec, arms_dir / spec["arm"], scratch), on_epoch_complete=publish_progress)
         for split in ("val", "test"):
-            eval_dist.main(["--preds_dir", str(runs_dir), "--runs", name, "--split", split,
-                            "--cap", str(spec["cap"]), "--out_dir", str(run_dir / f"eval_{split}")])
+            eval_dist.main(["--preds_dir", str(scratch), "--runs", name, "--split", split,
+                            "--cap", str(spec["cap"]), "--out_dir", str(scratch / name / f"eval_{split}")])
+        shutil.copytree(scratch / name, run_dir, dirs_exist_ok=True, ignore=shutil.ignore_patterns("epochs"))
         status = {"state": "evaluated", "finished_utc": _now(), "selection": result["meta"]["selection"],
                   "train_time_s": result["meta"]["train_time_s"]}
     except BaseException as exc:
