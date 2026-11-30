@@ -345,3 +345,51 @@ def test_diagnostics_tables(study, tmp_path, monkeypatch):
     path = tmp_path / "request.json"
     path.write_text(json.dumps({**study["request"], "action": "diagnose"}))
     assert launcher.load_request(path)["action"] == "diagnose"
+
+
+def test_study_coordinator_waits_for_arms_that_are_still_being_built(tmp_path, monkeypatch, study):
+    specs, events = study["specs"][:2], []
+
+    class Volume:
+        reloads = 0
+
+        def reload(self):
+            Volume.reloads += 1
+            if Volume.reloads == 3:  # the arms land on the Volume while the coordinator waits
+                (tmp_path / "late").mkdir()
+                (tmp_path / "late" / "cap_report.json").write_text("{}")
+
+        def commit(self):
+            pass
+
+    class Call:
+        def __init__(self, name):
+            self.object_id = name
+
+        def get(self):
+            return {"analysis": "/data/arm_studies/unit/analysis", "runs": 2}
+
+    def spawn(spec, *a):
+        events.append((spec["run_id"], (tmp_path / "late" / "cap_report.json").exists()))
+        return Call(spec["run_id"])
+
+    monkeypatch.setattr(launcher, "ROOT", tmp_path)
+    monkeypatch.setattr(launcher, "volume", Volume())
+    monkeypatch.setattr(launcher, "WAIT_POLL_S", 0.0)
+    monkeypatch.setattr(launcher.run_remote, "spawn", spawn)
+    monkeypatch.setattr(launcher.analyze_remote, "spawn", lambda study, cap, include: Call("analysis"))
+    status = launcher.study_remote.local(specs, "wait", "late", {"source_sha256": "abc"}, (), 1.0)
+    assert status["state"] == "completed" and events == [(s["run_id"], True) for s in specs]
+
+    with pytest.raises(FileNotFoundError, match="never"):
+        launcher.study_remote.local(specs, "wait2", "never", {"source_sha256": "abc"}, (), 1e-9)
+    assert json.loads((tmp_path / "arm_studies/wait2/status.json").read_text())["state"] == "failed" and len(events) == 2
+
+    path = tmp_path / "request.json"
+    path.write_text(json.dumps({**study["request"], "wait_hours": 6}))
+    assert launcher.load_request(path)["wait_hours"] == 6
+    path.write_text(json.dumps(study["request"]))
+    assert launcher.load_request(path)["wait_hours"] == 0
+    path.write_text(json.dumps({**study["request"], "wait_hours": -1}))
+    with pytest.raises(ValueError, match="wait_hours"):
+        launcher.load_request(path)
