@@ -280,6 +280,49 @@ def analyze(runs_dir, out_dir: str | Path, cap: float = 2048, n_boot: int = 10_0
     return {"per_run": per_run, "summary": summary, "pairwise": pairwise}
 
 
+def diagnostics(runs_dir, arms_dir: str | Path, out_dir: str | Path, cap: float = 2048, n_bins: int = 64) -> dict:
+    """Tables behind the diagnostic figures (scripts/figures/run_diagnostics.py).
+
+    train_loss.csv: mean logged training loss of every run in each epoch (each head in its own
+    units). lengths.csv: how many responses of each training arm, of validation and of test fall
+    in each of the n_bins log-spaced length bins. length_stats.csv: size and quantiles of the same
+    splits. Validation and test are read from the first arm (they are the same in every arm).
+    """
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    loss = []
+    for d in [Path(x) for x in ([runs_dir] if isinstance(runs_dir, (str, Path)) else runs_dir)]:
+        for p in sorted(d.iterdir()):
+            info = parse_run_id(p.name)
+            if not (p.is_dir() and info and (p / "train_log.csv").exists()):
+                continue
+            log = pd.read_csv(p / "train_log.csv")
+            by_epoch = log.groupby(np.ceil(log["epoch"] - 1e-9).clip(lower=1).astype(int))["loss"]
+            loss.append(pd.DataFrame({**info, "epoch": by_epoch.mean().index, "train_loss": by_epoch.mean().to_numpy(),
+                                      "n_logged": by_epoch.size().to_numpy()}))
+    arms = sorted((p for p in Path(arms_dir).iterdir() if p.is_dir() and (p / "train.parquet").exists()),
+                  key=lambda p: arm_key(p.name.removeprefix("arm_")))
+    splits = {f"train_{p.name.removeprefix('arm_')}": p / "train.parquet" for p in arms}
+    splits.update(val=arms[0] / "val.parquet", test=arms[0] / "test.parquet")
+    edges = D.make_log_bins(cap, n_bins)
+    hist, stats = [], []
+    for name, path in splits.items():
+        frame = pd.read_parquet(path)
+        y = frame["resp_len"].to_numpy(np.float64)
+        prompts = frame["prompt_hash" if "prompt_hash" in frame.columns else "conversation_id"].nunique()
+        hist.append(pd.DataFrame({"split": name, "bin": np.arange(n_bins), "lower_edge": edges,
+                                  "count": np.bincount(D.bin_index(y, edges), minlength=n_bins)}))
+        stats.append({"split": name, "n": len(y), "n_prompts": prompts, "responses_per_prompt": len(y) / prompts,
+                      "mean": y.mean(), "median": np.median(y), "p10": np.quantile(y, 0.1), "p90": np.quantile(y, 0.9),
+                      "p99": np.quantile(y, 0.99), "capped_share": float((y >= cap).mean()),
+                      "prompt_len_median": float(frame["prompt_len"].median())})
+    tables = {"train_loss": pd.concat(loss, ignore_index=True), "lengths": pd.concat(hist, ignore_index=True),
+              "length_stats": pd.DataFrame(stats)}
+    for name, table in tables.items():
+        table.to_csv(out_dir / f"{name}.csv", index=False)
+    return tables
+
+
 def main(argv: list[str] | None = None) -> dict:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--runs_dir", type=Path, nargs="+", required=True)
