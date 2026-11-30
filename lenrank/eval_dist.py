@@ -41,6 +41,7 @@ from scipy.special import ndtr
 
 from lenrank import dist as D
 from lenrank import gaussian as G
+from lenrank import logt as T
 from lenrank.evaluate import DISPLAY as _BASE_DISPLAY
 from lenrank.evaluate import PALETTE
 
@@ -128,7 +129,8 @@ def load_run(preds_dir: Path, run: str, split: str, data_dir: Path | None, model
     probs = None if probs is None else probs[keep]
 
     kind = "dist" if probs is not None else ("gaussian" if {"pred_mean", "pred_sigma"} <= set(df.columns)
-                                             else ("point" if "pred_len" in df.columns else "rank"))
+                                             else ("logt" if {"pred_logt_mu", "pred_logt_sigma"} <= set(df.columns)
+                                                   else ("point" if "pred_len" in df.columns else "rank")))
     edges = None
     if kind == "dist":
         run_cap = float(meta.get("cap", cap))
@@ -251,6 +253,17 @@ def evaluate_run(r: dict, cap: float, levels: list[float]) -> tuple[dict, np.nda
                    mean_pred=float(G.capped_mean(mu, sigma, cap).mean()),
                    negative_length_probability=float(ndtr(-mu / sigma).mean()),
                    kendall_tau_b_median=per_prompt_tau(codes, y_eff, mu))
+    elif kind == "logt":
+        mu = df["pred_logt_mu"].to_numpy(np.float64)
+        sigma = df["pred_logt_sigma"].to_numpy(np.float64)
+        per_row = T.crps(mu, sigma, y, cap, cens)
+        cov = T.coverage(mu, sigma, y, cap, cens, [0.5, 0.9])
+        curve = T.coverage(mu, sigma, y, cap, cens, levels)
+        median = np.clip(np.exp(mu), 1.0, cap)
+        row.update(crps=float(per_row.mean()), crps_se=clustered_se(codes, per_row),
+                   mae=D.crps(median, y, None, cap, cens), coverage_50=float(cov[0]), coverage_90=float(cov[1]),
+                   mean_pred=float(T.censored_mean(mu, sigma, cap).mean()),
+                   kendall_tau_b_median=per_prompt_tau(codes, y_eff, median))
     elif kind == "point":
         yhat = df["pred_len"].to_numpy(np.float64)
         per_row = D.crps(yhat, y, None, cap, cens, reduction="none")
