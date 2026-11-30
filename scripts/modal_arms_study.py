@@ -18,7 +18,9 @@ Launch from the repository root (detached; the local process exits once the stud
 The request file names the study and its grid, see load_request. Relaunching the same study
 skips runs that already finished and repeats the rest, so a failed or interrupted study can be
 resumed by submitting the same request again; never submit a study while it is still running.
-With "action": "analyze" only the comparison is recomputed. The arms come from
+With "action": "analyze" only the comparison is recomputed; "diagnose" writes the tables for the
+diagnostic figures (training loss per epoch, length distributions) to
+/data/arm_studies/<study>/diagnostics/. The arms come from
 scripts/modal_gaussian_prepare.py (/data/qwen_arms_v1) and each run checks their fingerprints
 against that preparation report before training.
 """
@@ -82,8 +84,8 @@ def load_request(path: str | Path) -> dict:
     missing, extra = REQUEST_KEYS - set(request), set(request) - REQUEST_KEYS
     if missing or extra:
         raise ValueError(f"request keys differ: missing={sorted(missing)}, extra={sorted(extra)}")
-    if request["action"] not in ("launch", "analyze"):
-        raise ValueError("action must be launch or analyze")
+    if request["action"] not in ("launch", "analyze", "diagnose"):
+        raise ValueError("action must be launch, analyze or diagnose")
     _name(request["study"]), _name(request["arms_name"])
     if not isinstance(request["include"], list) or request["study"] in request["include"]:
         raise ValueError("include must be a list of other study names")
@@ -215,6 +217,19 @@ def analyze_remote(study: str, cap: float = 2048, include: tuple[str, ...] = ())
     return {"analysis": str(final), "runs": int(len(result["per_run"]))}
 
 
+@app.function(image=image, cpu=2, memory=8192, timeout=30 * 60, volumes={"/data": volume})
+def diagnose_remote(study: str, cap: float = 2048, include: tuple[str, ...] = (), arms_name: str = "qwen_arms_v1") -> dict:
+    from lenrank.arms_study import diagnostics
+
+    study = _name(study)
+    volume.reload()
+    out = ROOT / "arm_studies" / study / "diagnostics"
+    tables = diagnostics([ROOT / "arm_runs" / _name(s) for s in (study, *include)], ROOT / _name(arms_name), out, cap,
+                         TRAINING["n_bins"])
+    volume.commit()
+    return {"diagnostics": str(out), "runs": int(tables["train_loss"].groupby(["head", "arm", "seed"]).ngroups)}
+
+
 @app.function(image=image, cpu=1, timeout=12 * 60 * 60, volumes={"/data": volume})
 def study_remote(specs: list[dict], study: str, arms_name: str, source: dict, include: tuple[str, ...] = ()) -> dict:
     study, arms_name = _name(study), _name(arms_name)
@@ -279,6 +294,8 @@ def launch(argv: list[str] | None = None) -> None:
     with app.run(detach=True):
         if request["action"] == "analyze":
             call = analyze_remote.spawn(request["study"], TRAINING["cap"], tuple(request["include"]))
+        elif request["action"] == "diagnose":
+            call = diagnose_remote.spawn(request["study"], TRAINING["cap"], tuple(request["include"]), request["arms_name"])
         else:
             call = study_remote.spawn(specs, request["study"], request["arms_name"], source_info(), tuple(request["include"]))
         print(f"Study: {request['study']} ({request['action']}, {len(specs)} runs)\nApp: {app.get_dashboard_url()}\n"
