@@ -1,9 +1,10 @@
 {
-  "action": "launch",
-  "study": "ltr-v1",
-  "heads": ["listmle"],
-  "arms": ["1x"],
+  "action": "diagnose",
+  "study": "arms-v1",
+  "heads": ["dist", "l1", "gaussian"],
+  "arms": ["1x", "4x", "20x"],
   "seeds": [0, 1, 2],
   "epochs": 6,
-  "patience": 6
+  "patience": 6,
+  "include": ["arms-v1-tie"]
 }
