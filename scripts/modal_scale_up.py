@@ -82,7 +82,8 @@ def load_request(path: str | Path) -> dict:
     return request
 
 
-@app.function(image=gen_image, gpu="T4", timeout=24 * 60 * 60, volumes={"/data": volume}, max_containers=10)
+@app.function(image=gen_image, gpu="T4", timeout=24 * 60 * 60, volumes={"/data": volume}, max_containers=10,
+              retries=2)
 def gen_worker(shard: int, n_shards: int, gen_name: str, size_scale: float) -> dict:
     from lenrank.gen import generate
 
@@ -143,6 +144,7 @@ def generate_scaled(gen_name: str, arms_name: str, size_scale: float, n_shards: 
         need = stage_target(STAGES["train_l1"], size_scale)
         manifest = generate.prompt_manifest(out, unique_prompts(args.data_dir, "train", args.seed), "train", need,
                                             AutoTokenizer.from_pretrained(args.model), args)
+        generate.write_stage_configs(args)  # once, here: workers that all wrote these files tripped over each other
         save(state="generating", prompts=int(len(manifest)))
         for _ in range(3):  # a worker that was interrupted leaves chunks for the next round
             results = list(gen_worker.map(range(n_shards), kwargs={"n_shards": n_shards, "gen_name": gen_name,
