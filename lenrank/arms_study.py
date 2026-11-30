@@ -1,6 +1,6 @@
 """Compare the equal-budget training arms (1x / 4x / 20x) across heads and seeds.
 
-Reads the runs of one study, <runs_dir>/<head>-<arm>-s<seed>/ (e.g. dist-4x-s1), each
+Reads the runs of one or more studies, <runs_dir>/<head>-<arm>-s<seed>/ (e.g. dist-4x-s1), each
 written by lenrank.train --select_best val_crps, and scores them on the shared test set
 (1,000 prompts x 20 answers). Outputs in <out_dir>:
 
@@ -18,7 +18,8 @@ Tail metrics. The scheduler uses upper quantiles, so besides CRPS we report the 
 90th / 95th percentile, which a calibrated model puts at 0.90 / 0.95. Predicted quantiles are
 clipped to [1, cap] and capped answers count as the cap, the convention CRPS uses here; a
 capped answer is "at or below" a quantile only when that quantile reaches the cap. A point
-forecast (L1) uses its one prediction for every quantile.
+forecast (L1) uses its one prediction for every quantile. The TIE baseline (head "tie",
+lenrank.logt) predicts a log-t distribution and is scored like the other distributions.
 
 Paired bootstrap. Every run is scored on the same test prompts, so two settings are compared
 on per-prompt mean scores. Each replicate resamples the test prompts (shared by both sides)
@@ -44,6 +45,7 @@ import pandas as pd
 from lenrank import dist as D
 from lenrank import eval_dist as E
 from lenrank import gaussian as G
+from lenrank import logt as T
 
 RUN_ID = re.compile(r"^(?P<head>[a-z0-9_]+)-(?P<arm>\d+x)-s(?P<seed>\d+)$")
 QUANTILE_LEVELS = (0.5, 0.9, 0.95)
@@ -81,6 +83,8 @@ def quantile_predictions(r: dict, cap: float, levels=QUANTILE_LEVELS) -> np.ndar
         q = D.quantiles(r["probs"], r["edges"], levels)
     elif kind == "gaussian":
         q = G.quantiles(df["pred_mean"].to_numpy(np.float64), df["pred_sigma"].to_numpy(np.float64), levels)
+    elif kind == "logt":
+        q = T.quantiles(df["pred_logt_mu"].to_numpy(np.float64), df["pred_logt_sigma"].to_numpy(np.float64), levels)
     elif kind == "point":
         q = np.repeat(df["pred_len"].to_numpy(np.float64)[:, None], len(levels), axis=1)
     else:
@@ -96,6 +100,8 @@ def per_row_crps(r: dict, cap: float) -> np.ndarray:
         return D.crps(r["probs"], y, r["edges"], cap, cens, reduction="none")
     if kind == "gaussian":
         return G.crps(df["pred_mean"].to_numpy(np.float64), df["pred_sigma"].to_numpy(np.float64), y, cap, cens)
+    if kind == "logt":
+        return T.crps(df["pred_logt_mu"].to_numpy(np.float64), df["pred_logt_sigma"].to_numpy(np.float64), y, cap, cens)
     if kind == "point":
         return D.crps(df["pred_len"].to_numpy(np.float64), y, None, cap, cens, reduction="none")
     raise ValueError(f"run {r['run']} has no length predictions (kind {kind})")
@@ -185,17 +191,25 @@ def summary_markdown(summary: pd.DataFrame) -> str:
     return "\n".join(lines) + "\n"
 
 
-def analyze(runs_dir: str | Path, out_dir: str | Path, cap: float = 2048, n_boot: int = 10_000, seed: int = 0) -> dict:
-    runs_dir, out = Path(runs_dir), Path(out_dir)
-    found = sorted((p.name, parse_run_id(p.name)) for p in runs_dir.iterdir()
-                   if p.is_dir() and parse_run_id(p.name) and (p / "test.parquet").exists())
+def analyze(runs_dir, out_dir: str | Path, cap: float = 2048, n_boot: int = 10_000, seed: int = 0) -> dict:
+    """runs_dir: one directory of runs or several (run names must then be unique across them)."""
+    dirs = [Path(runs_dir)] if isinstance(runs_dir, (str, Path)) else [Path(d) for d in runs_dir]
+    out = Path(out_dir)
+    where = {}
+    for d in dirs:
+        for p in sorted(d.iterdir()):
+            if p.is_dir() and parse_run_id(p.name) and (p / "test.parquet").exists():
+                if p.name in where:
+                    raise ValueError(f"run {p.name} exists in both {where[p.name]} and {d}")
+                where[p.name] = d
+    found = sorted((name, parse_run_id(name)) for name in where)
     if not found:
-        raise SystemExit(f"[arms_study] no finished runs under {runs_dir}")
+        raise SystemExit(f"[arms_study] no finished runs under {', '.join(map(str, dirs))}")
     out.mkdir(parents=True, exist_ok=True)
 
     per_run, prompts, histories, reference = [], {}, [], None
     for name, info in found:
-        r = E.load_run(runs_dir, name, "test", None, None, cap)
+        r = E.load_run(where[name], name, "test", None, None, cap)
         ids = r["df"]["conversation_id"].to_numpy()
         if reference is None:
             reference = ids
@@ -204,7 +218,7 @@ def analyze(runs_dir: str | Path, out_dir: str | Path, cap: float = 2048, n_boot
         row, table = score_run(r, cap)
         per_run.append({**info, **_selection(r["meta"]), **row})
         prompts[name] = table
-        hist = _val_history(runs_dir / name, info)
+        hist = _val_history(where[name] / name, info)
         if hist is not None:
             histories.append(hist)
         print(f"[arms_study] {name}: CRPS {row['crps']:.2f}, tau {row['kendall_tau_b']:.3f}", flush=True)
@@ -255,7 +269,7 @@ def analyze(runs_dir: str | Path, out_dir: str | Path, cap: float = 2048, n_boot
 
     if histories:
         pd.concat(histories, ignore_index=True).to_csv(out / "val_history.csv", index=False)
-    meta = {"runs_dir": str(runs_dir), "runs": [n for n, _ in found], "split": "test", "cap": cap,
+    meta = {"runs_dirs": [str(d) for d in dirs], "runs": [n for n, _ in found], "split": "test", "cap": cap,
             "n_test_rows": int(len(reference)), "n_test_prompts": int(len(index)), "n_boot": n_boot, "bootstrap_seed": seed,
             "difference": "a minus b; negative means a has the lower (better) loss",
             "bootstrap": "test prompts resampled jointly for both sides, seeds resampled within each side",
@@ -268,7 +282,7 @@ def analyze(runs_dir: str | Path, out_dir: str | Path, cap: float = 2048, n_boot
 
 def main(argv: list[str] | None = None) -> dict:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--runs_dir", type=Path, required=True)
+    p.add_argument("--runs_dir", type=Path, nargs="+", required=True)
     p.add_argument("--out_dir", type=Path, required=True)
     p.add_argument("--cap", type=float, default=2048)
     p.add_argument("--n_boot", type=int, default=10_000)
