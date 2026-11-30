@@ -12,7 +12,7 @@ Policies (lower rank runs first; see lenrank.sim.batching):
     mean64             non-preemptive, shortest predicted mean of the 64-bin head first
     l1_preempt         preemptive, L1 prediction minus tokens produced
     gittins            preemptive Gittins index from the 64-bin distribution of `ours`
-    gittins_nocharge   the same without charging challengers for the recompute they cause
+    gittins_<c>charge  the same with another charge for the recompute a preemption causes
     gittins_<key>      Gittins index from another predictor's distribution
     fair_S<s>          gittins plus the deadline arrival + s / (1 - rho) * predicted p90 service
     tie_tau<t>         Zheng et al. (2026): mean + beta * CVaR with waiting-time decay, time constant t
@@ -20,9 +20,16 @@ Policies (lower rank runs first; see lenrank.sim.batching):
     ltr_w<w>_q<q>      the same with the starvation counter (promote after w, for q of service)
     oracle_sjf/_srpt   true lengths, non-preemptive and preemptive
 
+A challenger that would preempt is charged for the recompute it causes (lenrank.sim.batching):
+"none", "own" (once), "queue" (once per waiting request per slot) or "load" (the queue charge
+times 1 / (1 - rho), which also counts the requests that arrive before the queue drains). The
+request's "charge" (default "load") is used by l1_preempt, gittins*, fair_* and oracle_srpt;
+ltr_* preempts without a charge, as published.
+
 Latency is completion minus arrival, slowdown is latency over the request's own service, and
-length deciles are deciles of service. Requests in the first and last tenth of each workload
-are simulated but not measured.
+length deciles are deciles of service. The fairness line is 1 / (1 - rho), the slowdown every
+request gets under processor sharing on one server. Requests in the first and last tenth of
+each workload are simulated but not measured.
 """
 from __future__ import annotations
 
@@ -39,6 +46,8 @@ from lenrank.sim import gittins as gt
 
 REQUEST_KEYS = {"study", "runs", "ours", "seeds", "sim_seeds", "loads", "slots", "prefill_cost", "slack",
                 "tie_tau", "ltr"}
+OPTIONAL_KEYS = {"sim_seed_start", "charge"}  # first simulation seed (default 0); main charge (default "load")
+CHARGE_MODES = ("none", "own", "queue", "load")
 CELL = ["rho", "n_slots", "prefill_cost"]
 WORKLOAD = ["train_seed", "sim_seed"]
 TUNED = ("tie", "ltr")  # families reported at their best setting per cell
@@ -50,7 +59,7 @@ BASELINE = "l1"
 # --------------------------------------------------------------------------------------
 def build_cells(request: dict) -> list[dict]:
     """One cell per (load, slots, prefill cost, training seed, simulation seed)."""
-    missing, extra = REQUEST_KEYS - set(request), set(request) - REQUEST_KEYS
+    missing, extra = REQUEST_KEYS - set(request), set(request) - REQUEST_KEYS - OPTIONAL_KEYS
     if missing or extra:
         raise ValueError(f"request keys differ: missing={sorted(missing)}, extra={sorted(extra)}")
     if request["ours"] not in request["runs"]:
@@ -65,12 +74,15 @@ def build_cells(request: dict) -> list[dict]:
         raise ValueError("slack and tie_tau must be positive")
     if any(len(pair) != 2 or min(pair) <= 0 for pair in request["ltr"]):
         raise ValueError("ltr must hold [starve_after, quantum] pairs of positive numbers")
+    if request.get("charge", "load") not in CHARGE_MODES:
+        raise ValueError(f"charge must be one of {CHARGE_MODES}")
     if int(request["sim_seeds"]) < 1 or not request["seeds"]:
         raise ValueError("need at least one training seed and one simulation seed")
+    start = int(request.get("sim_seed_start", 0))
     return [{"rho": float(rho), "n_slots": int(slots), "prefill_cost": float(cost), "train_seed": int(seed),
              "sim_seed": int(sim)}
             for rho in request["loads"] for slots in request["slots"] for cost in request["prefill_cost"]
-            for seed in request["seeds"] for sim in range(int(request["sim_seeds"]))]
+            for seed in request["seeds"] for sim in range(start, start + int(request["sim_seeds"]))]
 
 
 # --------------------------------------------------------------------------------------
@@ -143,15 +155,21 @@ def make_workload(frame: pd.DataFrame, cell: dict) -> dict:
             "service": service}
 
 
+def _charge(mode: str, rho: float) -> dict:
+    return {"charge": "queue" if mode == "load" else mode, "charge_scale": 1.0 / (1.0 - rho) if mode == "load" else 1.0}
+
+
 def build_policies(preds: dict, work: dict, cell: dict, request: dict) -> dict:
     rows, arr, prompt = work["rows"], work["arrivals"], preds["prompt"][work["rows"]]
     prefill = cell["prefill_cost"] * work["prompt_len"]
+    main = request.get("charge", "load")
+    charge = _charge(main, cell["rho"])
     out = {"fcfs": bt.Static(arr), "oracle_sjf": bt.Static(work["service"]),
-           "oracle_srpt": bt.Remaining(work["length"], charge_switch=True)}
+           "oracle_srpt": bt.Remaining(work["length"], **charge)}
     for key, p in preds["pred"].items():
         if p["head"] == "point":
             out["l1"] = bt.Static(p["length"][rows] + prefill)
-            out["l1_preempt"] = bt.Remaining(p["length"][rows], charge_switch=True)
+            out["l1_preempt"] = bt.Remaining(p["length"][rows], **charge)
         elif p["head"] == "rank":
             score = p["score"][rows]
             out["ltr_plain"] = bt.Static(score, preemptive=True)
@@ -159,21 +177,24 @@ def build_policies(preds: dict, work: dict, cell: dict, request: dict) -> dict:
                 out[f"ltr_w{starve:g}_q{quantum:g}"] = bt.StarvationGuard(bt.Static(score, preemptive=True), starve, quantum)
         elif key == request["ours"]:
             out["mean64"] = bt.Static(p["mean"][rows] + prefill)
-            out["gittins"] = bt.Gittins(p["table"], prompt)
-            out["gittins_nocharge"] = bt.Gittins(p["table"], prompt, charge_switch=False)
+            out["gittins"] = bt.Gittins(p["table"], prompt, **charge)
+            for mode in CHARGE_MODES:
+                if mode != main:
+                    name = "gittins_nocharge" if mode == "none" else f"gittins_{mode}charge"
+                    out[name] = bt.Gittins(p["table"], prompt, **_charge(mode, cell["rho"]))
             q90 = p["q90"][rows]
             for slack in request["slack"]:
                 deadline = arr + slack / (1.0 - cell["rho"]) * (prefill + q90)
-                out[f"fair_S{slack:g}"] = bt.Deadline(bt.Gittins(p["table"], prompt), deadline, q90)
+                out[f"fair_S{slack:g}"] = bt.Deadline(bt.Gittins(p["table"], prompt, **charge), deadline, q90)
         else:
-            out[f"gittins_{key}"] = bt.Gittins(p["table"], prompt)
+            out[f"gittins_{key}"] = bt.Gittins(p["table"], prompt, **charge)
         if p["head"] == "tie":
             for tau in request["tie_tau"]:
                 out[f"tie_tau{tau:g}"] = bt.TieScore(p["mean"][rows], p["cvar"][rows], arr, tau=tau)
     return out
 
 
-def measure(work: dict, res: bt.SimResult) -> dict:
+def measure(work: dict, res: bt.SimResult, line: float) -> dict:
     n = len(work["arrivals"])
     keep = slice(n // 10, n - n // 10)
     service = work["service"][keep]
@@ -183,6 +204,7 @@ def measure(work: dict, res: bt.SimResult) -> dict:
     out = {"mean_latency": latency.mean(), "p50_latency": np.quantile(latency, 0.5),
            "p90_latency": np.quantile(latency, 0.9), "p99_latency": np.quantile(latency, 0.99),
            "mean_slowdown": slowdown.mean(), "p90_slowdown": np.quantile(slowdown, 0.9),
+           "p99_slowdown": np.quantile(slowdown, 0.99), "share_over_line": (slowdown > line).mean(),
            "preemptions_per_request": res.preemptions[keep].mean(),
            "recompute_share": res.recompute_time / res.busy_time}
     for d in range(10):
@@ -198,7 +220,7 @@ def run_cell(preds: dict, cell: dict, request: dict) -> list[dict]:
     for name, policy in build_policies(preds, work, cell, request).items():
         res = bt.simulate(work["arrivals"], work["length"], policy, n_slots=cell["n_slots"],
                           prompt_len=work["prompt_len"], prefill_cost=cell["prefill_cost"])
-        rows.append({**cell, "policy": name, **measure(work, res)})
+        rows.append({**cell, "policy": name, **measure(work, res, 1.0 / (1.0 - cell["rho"]))})
     return rows
 
 
