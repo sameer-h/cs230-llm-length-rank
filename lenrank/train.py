@@ -15,6 +15,12 @@ Outputs in <out_dir>/<run_name>/:
     val_history.csv             step, kendall_tau_b, weighted_pairwise_acc (monitoring subset)
     model.pt                    only with --save_model
 
+TIE baseline (--loss tie; Zheng et al., arXiv:2604.00499): the head regresses the z-scored
+parameters of a log-t distribution fitted to each training prompt's answers (lenrank.logt), so
+the training split needs several answers per prompt. Its prediction files add prompt_hash,
+censored, pred_logt_mu, pred_logt_sigma, pred_mean (the mean censored at --cap, = score) and
+the same quantile columns as the distribution head; val_history.csv adds val_crps.
+
 --select_best val_crps evaluates validation after every epoch, keeps the weights of the epoch
 with the lowest validation CRPS and writes the predictions, model.pt and the final metrics from
 those weights (meta.json records the choice under "selection"); --patience stops early.
@@ -65,11 +71,12 @@ from tqdm.auto import tqdm
 
 from lenrank import dist as distmod
 from lenrank import gaussian
+from lenrank import logt
 from lenrank import losses as lossmod
 from lenrank.data.dataset import EpochBatchSampler, PadCollator, PromptDataset, load_split, subsample_positions
 from lenrank.models.encoder import LengthRanker
 
-LOSSES = ("mse_log", "pairwise", "pairwise_weighted", "listmle", "bucket", "l1", "dist", "gaussian")
+LOSSES = ("mse_log", "pairwise", "pairwise_weighted", "listmle", "bucket", "l1", "dist", "gaussian", "tie")
 RANKING_LOSSES = ("pairwise", "pairwise_weighted", "listmle")
 POINT_LOSSES = ("mse_log", "l1")  # prediction files carry pred_len (tokens)
 PRED_COLUMNS = ["conversation_id", "model", "prompt_len", "resp_len", "score"]
@@ -80,7 +87,8 @@ DIST_PRED_COLUMNS = ["pred_mean", *distmod.DEFAULT_QUANTILES]
 
 def val_history_columns(loss: str) -> list[str]:
     """Monitoring columns: ranking metrics, plus NLL / CRPS for the distribution and L1 heads."""
-    extra = {"dist": ["val_nll", "val_crps"], "gaussian": ["val_nll", "val_crps"], "l1": ["val_crps"]}.get(loss, [])
+    extra = {"dist": ["val_nll", "val_crps"], "gaussian": ["val_nll", "val_crps"], "l1": ["val_crps"],
+             "tie": ["val_crps"]}.get(loss, [])
     return VAL_HISTORY_COLUMNS + extra
 
 
@@ -246,6 +254,7 @@ def make_loss_fn(
     cap: float | None = None,
     gaussian_scale: float = 1.0,
     sigma_floor: float = 1e-3,
+    tie_targets: torch.Tensor | None = None,
 ) -> Callable[[torch.Tensor, dict], torch.Tensor]:
     """Return f(model_output, batch) -> scalar loss. Pairs stay within `batch['group']`.
 
@@ -258,6 +267,8 @@ def make_loss_fn(
             # Lengths and flags stay on the CPU: bins are assigned in float64 on the host.
             c = None if cens_t is None else cens_t[batch["index"]]
             return lossmod.dist_nll_loss(out, batch["resp_len"], c, dist_edges)
+        if loss == "tie":  # regression onto the prompt's fitted log-t parameters (z-scored)
+            return torch.nn.functional.mse_loss(out, tie_targets[batch["index"]].to(out.device))
         lengths = batch["resp_len"].to(out.device)
         if loss == "gaussian":
             return gaussian.nll_torch(out, lengths, gaussian_scale, sigma_floor)
@@ -505,7 +516,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--eval_every_epoch", action="store_true", help="evaluate validation at each complete epoch")
     p.add_argument("--select_best", default="none", choices=["none", "val_crps"],
                    help="val_crps: keep the weights of the complete epoch with the lowest validation CRPS and write "
-                        "the final predictions from them (dist, gaussian and l1; implies --eval_every_epoch)")
+                        "the final predictions from them (dist, gaussian, tie and l1; implies --eval_every_epoch)")
     p.add_argument("--patience", type=int, default=None,
                    help="with --select_best: stop once this many epochs in a row have not improved validation CRPS")
     p.add_argument("--bench_bs1", type=int, default=200, help="single-prompt latency passes (0 to skip)")
@@ -609,10 +620,28 @@ def main(argv: Sequence[str] | None = None, on_epoch_complete: Callable[[int], b
         n_outputs = 2
     if args.loss == "l1":
         l1_scale = float(np.minimum(train_L, cap).mean())
+    tie_stats, tie_targets = None, None
+    if args.loss == "tie":
+        # TIE (Zheng et al., arXiv:2604.00499): fit a log-t to each training prompt's answers and
+        # regress the z-scored mu and log(1 + sigma); every row carries its prompt's targets.
+        if "prompt_hash" not in df_train.columns:
+            raise SystemExit("[train] --loss tie needs a prompt_hash column to group a prompt's answers")
+        codes = pd.factorize(df_train["prompt_hash"])[0]
+        fit_mu, fit_sigma = logt.fit_groups(train_L, codes)
+        fit_s = np.log1p(fit_sigma)
+        tie_stats = {"nu": logt.NU, "mu_mean": float(fit_mu.mean()), "mu_std": float(fit_mu.std() + 1e-8),
+                     "s_mean": float(fit_s.mean()), "s_std": float(fit_s.std() + 1e-8),
+                     "n_prompts": int(fit_mu.size), "answers_per_prompt": float(len(codes) / fit_mu.size),
+                     "share_at_sigma_min": float((fit_sigma <= logt.SIGMA_MIN).mean())}
+        tie_targets = torch.from_numpy(np.stack([(fit_mu[codes] - tie_stats["mu_mean"]) / tie_stats["mu_std"],
+                                                 (fit_s[codes] - tie_stats["s_mean"]) / tie_stats["s_std"]], axis=1)).float()
+        n_outputs = 2
     postprocess = (lambda o: torch.softmax(o, dim=-1)) if args.loss == "dist" else None
+    if args.loss == "tie":
+        postprocess = lambda o: logt.parameters(o, tie_stats)
     if args.loss == "gaussian":
         postprocess = lambda o: gaussian.parameters(o, gaussian_scale, args.gaussian_sigma_floor)
-    out_dim = n_outputs if args.loss in ("dist", "gaussian") else None
+    out_dim = n_outputs if args.loss in ("dist", "gaussian", "tie") else None
     hist_cols = val_history_columns(args.loss)
 
     batch_by_model = args.batch_by_model == "on" or (
@@ -657,7 +686,8 @@ def main(argv: Sequence[str] | None = None, on_epoch_complete: Callable[[int], b
     scaler = torch.amp.GradScaler("cuda", enabled=amp_dtype == torch.float16)
     loss_fn = make_loss_fn(args.loss, target_mean, target_std, bucket_edges,
                            dist_edges=dist_edges, censored=cens_train, l1_scale=l1_scale, cap=cap,
-                           gaussian_scale=gaussian_scale, sigma_floor=args.gaussian_sigma_floor)
+                           gaussian_scale=gaussian_scale, sigma_floor=args.gaussian_sigma_floor,
+                           tie_targets=tie_targets)
     precision_name = {None: "fp32", torch.bfloat16: "bf16", torch.float16: "fp16+GradScaler"}[amp_dtype]
 
     def model_payload() -> dict:
@@ -667,7 +697,7 @@ def main(argv: Sequence[str] | None = None, on_epoch_complete: Callable[[int], b
                 "target_log1p_mean": target_mean, "target_log1p_std": target_std,
                 "dropout": args.dropout, "max_len": args.max_len, "condition_on_model": args.condition_on_model,
                 "models": models, "encoder_revision": encoder_revision, "gaussian_scale": gaussian_scale,
-                "gaussian_sigma_floor": args.gaussian_sigma_floor}
+                "gaussian_sigma_floor": args.gaussian_sigma_floor, "tie": tie_stats}
 
     counts = df_train["model"].value_counts()
     print(f"[train] run={run_name} loss={args.loss} device={device.type} precision={precision_name}")
@@ -729,6 +759,8 @@ def main(argv: Sequence[str] | None = None, on_epoch_complete: Callable[[int], b
     def to_scores(out: np.ndarray) -> np.ndarray:
         if args.loss == "gaussian":
             return gaussian.capped_mean(out[:, 0], out[:, 1], cap)
+        if args.loss == "tie":
+            return logt.censored_mean(out[:, 0], out[:, 1], cap)
         return distmod.mean_length(out, dist_edges) if args.loss == "dist" else out
 
     def prob_metrics(out: np.ndarray, y: np.ndarray, cens: np.ndarray, full: bool = False) -> dict:
@@ -744,6 +776,12 @@ def main(argv: Sequence[str] | None = None, on_epoch_complete: Callable[[int], b
             m = {"nll": gaussian.nll(mu, sigma, y), "crps": float(gaussian.crps(mu, sigma, y, cap, cens).mean())}
             if full:
                 cov = gaussian.coverage(mu, sigma, y, cap, cens, [0.5, 0.9])
+                m.update(coverage_50=float(cov[0]), coverage_90=float(cov[1]))
+            return m
+        if args.loss == "tie":
+            m = {"crps": float(logt.crps(out[:, 0], out[:, 1], y, cap, cens).mean())}
+            if full:
+                cov = logt.coverage(out[:, 0], out[:, 1], y, cap, cens, [0.5, 0.9])
                 m.update(coverage_50=float(cov[0]), coverage_90=float(cov[1]))
             return m
         if args.loss in POINT_LOSSES and (full or args.loss == "l1"):
@@ -889,7 +927,7 @@ def main(argv: Sequence[str] | None = None, on_epoch_complete: Callable[[int], b
     def prediction_columns(out: np.ndarray, df: pd.DataFrame, cens: np.ndarray) -> tuple[np.ndarray, dict]:
         """score plus the extra prediction-file columns of the distribution and point heads."""
         scores = to_scores(out)
-        if args.loss not in ("dist", "gaussian") and args.loss not in POINT_LOSSES:
+        if args.loss not in ("dist", "gaussian", "tie") and args.loss not in POINT_LOSSES:
             return scores, {}
         extra = {"prompt_hash": df["prompt_hash"].to_numpy()} if "prompt_hash" in df.columns else {}
         extra["censored"] = cens
@@ -901,6 +939,12 @@ def main(argv: Sequence[str] | None = None, on_epoch_complete: Callable[[int], b
             extra.update({name: q[:, j] for j, name in enumerate(distmod.DEFAULT_QUANTILES)})
             if "sample_idx" in df.columns:
                 extra["sample_idx"] = df["sample_idx"].to_numpy()
+        elif args.loss == "tie":
+            extra["pred_logt_mu"] = out[:, 0]
+            extra["pred_logt_sigma"] = out[:, 1]
+            extra["pred_mean"] = scores
+            q = np.clip(logt.quantiles(out[:, 0], out[:, 1], list(distmod.DEFAULT_QUANTILES.values())), 1.0, cap)
+            extra.update({name: q[:, j] for j, name in enumerate(distmod.DEFAULT_QUANTILES)})
         elif args.loss == "dist":
             Q = distmod.quantiles(out, dist_edges, list(distmod.DEFAULT_QUANTILES.values()))
             extra["pred_mean"] = scores
@@ -984,6 +1028,7 @@ def main(argv: Sequence[str] | None = None, on_epoch_complete: Callable[[int], b
         "dist_score": "predicted mean length (geometric bin midpoints; overflow bin at the cap, a lower bound)"
         if args.loss == "dist" else None,
         "l1_scale": l1_scale if args.loss == "l1" else None,
+        "tie": tie_stats,
         "pred_len": {"l1": "score * l1_scale (tokens)",
                      "mse_log": "expm1(score * target_log1p_std + target_log1p_mean) (tokens)"}.get(args.loss),
         "head_bias_init": "prior" if bias_init else "zero",
