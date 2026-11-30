@@ -1,8 +1,8 @@
 {
   "action": "launch",
-  "study": "arms-v1",
-  "heads": ["dist", "l1", "gaussian"],
-  "arms": ["1x", "4x", "20x"],
+  "study": "arms-v1-tie",
+  "heads": ["tie"],
+  "arms": ["20x"],
   "seeds": [0, 1, 2],
   "epochs": 6,
   "patience": 6
