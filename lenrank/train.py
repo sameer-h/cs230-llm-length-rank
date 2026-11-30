@@ -15,6 +15,10 @@ Outputs in <out_dir>/<run_name>/:
     val_history.csv             step, kendall_tau_b, weighted_pairwise_acc (monitoring subset)
     model.pt                    only with --save_model
 
+--select_best val_crps evaluates validation after every epoch, keeps the weights of the epoch
+with the lowest validation CRPS and writes the predictions, model.pt and the final metrics from
+those weights (meta.json records the choice under "selection"); --patience stops early.
+
 Distribution head (--loss dist): the head outputs probabilities over --n_bins length bins
 (log-spaced finite bins over [1, --cap) plus an overflow bin, see lenrank.dist) trained with
 a censored negative log-likelihood. Its prediction files add prompt_hash, censored and
@@ -499,6 +503,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--log_every", type=int, default=50)
     p.add_argument("--eval_every_steps", type=int, default=None)
     p.add_argument("--eval_every_epoch", action="store_true", help="evaluate validation at each complete epoch")
+    p.add_argument("--select_best", default="none", choices=["none", "val_crps"],
+                   help="val_crps: keep the weights of the complete epoch with the lowest validation CRPS and write "
+                        "the final predictions from them (dist, gaussian and l1; implies --eval_every_epoch)")
+    p.add_argument("--patience", type=int, default=None,
+                   help="with --select_best: stop once this many epochs in a row have not improved validation CRPS")
     p.add_argument("--bench_bs1", type=int, default=200, help="single-prompt latency passes (0 to skip)")
     p.add_argument("--save_model", action="store_true")
     p.add_argument("--validation_only", action="store_true", help="do not load or evaluate the test split")
@@ -522,6 +531,14 @@ def main(argv: Sequence[str] | None = None, on_epoch_complete: Callable[[int], b
     if resume and checkpoint_path is None:
         raise ValueError("resuming requires a checkpoint path")
     args = parse_args(argv)
+    if args.select_best != "none":
+        if "val_crps" not in val_history_columns(args.loss):
+            raise SystemExit(f"[train] --select_best {args.select_best} needs a head that logs val_crps, not {args.loss}")
+        if args.max_eval is not None:
+            raise SystemExit("[train] --select_best scores the full validation split; drop --max_eval")
+        args.eval_every_epoch = True
+    if args.patience is not None and (args.select_best == "none" or args.patience < 1):
+        raise SystemExit("[train] --patience needs --select_best and a value of at least 1")
     t_start = time.perf_counter()
     set_seed(args.seed)
     device = resolve_device(args.device)
@@ -673,6 +690,7 @@ def main(argv: Sequence[str] | None = None, on_epoch_complete: Callable[[int], b
     step, n_ex, n_tok = 0, 0, 0
     train_time = 0.0
     start_epoch = 0
+    best = {"value": math.inf, "epoch": 0, "step": 0, "state": None}  # lowest validation CRPS so far
     if resume:
         checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=False)
         if (checkpoint["args"] != vars(args) or checkpoint["steps_per_epoch"] != steps_per_epoch
@@ -689,6 +707,7 @@ def main(argv: Sequence[str] | None = None, on_epoch_complete: Callable[[int], b
         step, n_ex, n_tok = checkpoint["step"], checkpoint["n_ex"], checkpoint["n_tok"]
         train_time = checkpoint["train_time"]
         train_log, val_history = checkpoint["train_log"], checkpoint["val_history"]
+        best = checkpoint.get("best", best)
         pd.DataFrame(train_log, columns=TRAIN_LOG_COLUMNS).to_csv(run_dir / "train_log.csv", index=False)
         if val_history:
             pd.DataFrame(val_history, columns=hist_cols).to_csv(run_dir / "val_history.csv", index=False)
@@ -818,6 +837,11 @@ def main(argv: Sequence[str] | None = None, on_epoch_complete: Callable[[int], b
             if args.loss == "gaussian":
                 save_epoch_model(run_dir / "epochs" / f"epoch-{epoch + 1:04d}" / "model.pt",
                                  {**model_payload(), "epoch": epoch + 1, "step": step})
+            if args.select_best != "none":
+                value = float(val_history[-1]["val_crps"])
+                if value < best["value"]:
+                    best = {"value": value, "epoch": epoch + 1, "step": step,
+                            "state": {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}}
             if checkpoint_path is not None:
                 checkpoint = {
                     "args": vars(args), "steps_per_epoch": steps_per_epoch, "total_steps": total_steps,
@@ -828,6 +852,7 @@ def main(argv: Sequence[str] | None = None, on_epoch_complete: Callable[[int], b
                     "scaler": scaler.state_dict(), "python_rng": random.getstate(),
                     "numpy_rng": np.random.get_state(), "torch_rng": torch.get_rng_state(),
                     "cuda_rng": torch.cuda.get_rng_state_all() if device.type == "cuda" else None,
+                    "best": best,
                 }
                 temp_checkpoint = checkpoint_path.with_name(checkpoint_path.name + ".tmp")
                 torch.save(checkpoint, temp_checkpoint)
@@ -835,12 +860,21 @@ def main(argv: Sequence[str] | None = None, on_epoch_complete: Callable[[int], b
             if on_epoch_complete is not None and on_epoch_complete(epoch + 1):
                 stopped_early = step < total_steps
                 break
+            if args.patience is not None and epoch + 1 - best["epoch"] >= args.patience:
+                print(f"[train] no validation CRPS improvement for {args.patience} epochs; stopping after epoch {epoch + 1}")
+                stopped_early = step < total_steps
+                break
 
     train_ex_s = n_ex / train_time if train_time > 0 else float("nan")
     print(f"[train] {step} steps, {n_ex} examples in {train_time:.1f}s: {train_ex_s:.1f} examples/s, "
           f"{n_tok / max(train_time, 1e-9):.0f} tokens/s")
 
-    # ---- final predictions (end-of-training checkpoint, no test-set selection) -------------
+    # ---- final predictions: the end-of-training weights, or with --select_best the epoch with
+    # the lowest validation CRPS. The test split is never used to choose anything. ---------
+    selected = best["state"] is not None
+    if selected:
+        model.load_state_dict(best["state"])
+        print(f"[train] selected epoch {best['epoch']} (step {best['step']}, val CRPS {best['value']:.4f})")
     empty_cache(device)
     pred_kw = dict(postprocess=postprocess, out_dim=out_dim, progress=progress)
     val_out, val_infer_ex_s = predict(model, val_ds, collator, device, amp_dtype, eval_bs, desc="val", **pred_kw)
@@ -849,7 +883,7 @@ def main(argv: Sequence[str] | None = None, on_epoch_complete: Callable[[int], b
         infer_ex_s = val_infer_ex_s
     else:
         test_out, infer_ex_s = predict(model, test_ds, collator, device, amp_dtype, eval_bs, desc="test", **pred_kw)
-    if not val_history or val_history[-1]["step"] != step:
+    if not selected and (not val_history or val_history[-1]["step"] != step):
         record_val(step, val_out[mon_pos], verbose=False)
 
     def prediction_columns(out: np.ndarray, df: pd.DataFrame, cens: np.ndarray) -> tuple[np.ndarray, dict]:
@@ -923,6 +957,9 @@ def main(argv: Sequence[str] | None = None, on_epoch_complete: Callable[[int], b
         "steps": step,
         "steps_per_epoch": steps_per_epoch,
         "stopped_early": stopped_early,
+        "selection": ({"criterion": args.select_best, "selected_epoch": best["epoch"], "selected_step": best["step"],
+                       "val_crps": best["value"], "patience": args.patience,
+                       "epochs_run": round(step / steps_per_epoch, 4)} if selected else None),
         "warmup_steps": warmup_steps,
         "eval_batch_size": eval_bs,
         "batch_by_model": batch_by_model,
