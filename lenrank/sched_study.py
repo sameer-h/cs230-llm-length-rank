@@ -91,7 +91,7 @@ def load_predictors(root: str | Path, runs: dict, seed: int) -> dict:
             ids = frame["prompt_hash"] if "prompt_hash" in frame.columns else frame["conversation_id"]
             _, first, prompt = np.unique(ids.to_numpy(), return_index=True, return_inverse=True)
             out.update(frame=frame[["conversation_id", "prompt_len", "resp_len"]].reset_index(drop=True),
-                       first=first, prompt=prompt, cap=float(meta.get("cap", 2048)))
+                       first=first, prompt=prompt, cap=float(meta["args"]["cap"]))
         elif not (frame["conversation_id"].to_numpy() == out["frame"]["conversation_id"].to_numpy()).all() \
                 or not (frame["resp_len"].to_numpy() == out["frame"]["resp_len"].to_numpy()).all():
             raise ValueError(f"{run_dir} is scored on different test rows")
@@ -105,7 +105,7 @@ def _predictor(head: str, frame: pd.DataFrame, run_dir: Path, meta: dict, shared
         return {"head": "point", "length": np.clip(frame["pred_len"].to_numpy(np.float64), 1.0, cap)}
     if head == "listmle":
         return {"head": "rank", "score": frame["score"].to_numpy(np.float64)}
-    edges = distmod.make_log_bins(cap, int(meta.get("n_bins", 64)))
+    edges = distmod.make_log_bins(cap, int(meta["args"]["n_bins"]))  # every head shares the 64-bin grid
     if head == "dist":
         probs = np.load(run_dir / "test_probs.npy")[first].astype(np.float64)
         mean, q90 = frame["pred_mean"].to_numpy(np.float64), frame["pred_q90"].to_numpy(np.float64)
