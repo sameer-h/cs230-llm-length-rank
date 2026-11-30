@@ -1,10 +1,9 @@
 {
   "action": "launch",
-  "study": "smoke-1",
+  "study": "arms-v1",
   "heads": ["dist", "l1", "gaussian"],
   "arms": ["1x", "4x", "20x"],
-  "seeds": [0],
-  "epochs": 2,
-  "patience": 2,
-  "max_train": 256
+  "seeds": [0, 1, 2],
+  "epochs": 6,
+  "patience": 6
 }
