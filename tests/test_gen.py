@@ -614,3 +614,28 @@ def test_scale_up_request_and_generation_arguments(tmp_path):
         path.write_text(json.dumps(bad))
         with pytest.raises(ValueError):
             S.load_request(path)
+
+
+def test_stage_configs_are_written_once_before_parallel_workers(env, tmp_path, monkeypatch):
+    out = tmp_path / "once"
+    args = generate.build_parser().parse_args([*env["base"], "--out_dir", str(out), "--stage", "train_l1", "train_l4"])
+    configs = generate.write_stage_configs(args)
+    assert [c["stage"] for c in configs] == ["train_l1", "train_l4"]
+    paths = [out / s / generate.STAGE_CONFIG for s in ("train_l1", "train_l4")]
+    before = [p.read_bytes() for p in paths]
+    assert not G.chunk_paths(out, "train_l1")  # nothing is generated here
+    # A worker that starts later finds its settings already there and leaves the file alone.
+    monkeypatch.setattr(generate, "_utc_now", lambda: "2099-01-01T00:00:00Z")
+    run_gen(env, out, "--stage", "train_l1", "--shard", "0/2")
+    assert [p.read_bytes() for p in paths] == before
+    with pytest.raises(SystemExit, match="different settings"):
+        run_gen(env, out, "--stage", "train_l1", "--seed", "1")
+
+
+def test_unreadable_stage_config_is_rewritten(env, tmp_path):
+    out = tmp_path / "torn"
+    (out / "train_l1").mkdir(parents=True)
+    (out / "train_l1" / generate.STAGE_CONFIG).write_text("")  # a reader caught another worker's write half way
+    run_gen(env, out, "--stage", "train_l1", "--shard", "0/2")
+    saved = json.loads((out / "train_l1" / generate.STAGE_CONFIG).read_text())
+    assert saved["n_prompts"] == targets()["train_l1"] and G.chunk_paths(out, "train_l1")
