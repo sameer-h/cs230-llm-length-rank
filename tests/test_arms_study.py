@@ -75,7 +75,7 @@ def test_request_validation(tmp_path, study):
     path.write_text(json.dumps({**study["request"], "include": ["unit"]}))
     with pytest.raises(ValueError, match="include"):
         launcher.load_request(path)
-    for bad in ({"heads": ["listmle"]}, {"arms": ["2x"]}, {"seeds": [0, 0]}, {"epochs": 0}, {"patience": 0}, {"seeds": []}):
+    for bad in ({"heads": ["bucket"]}, {"arms": ["2x"]}, {"seeds": [0, 0]}, {"epochs": 0}, {"patience": 0}, {"seeds": []}):
         with pytest.raises(ValueError):
             launcher.build_specs({**request, **bad})
     path.write_text(json.dumps({**study["request"], "study": "a/b"}))
@@ -268,3 +268,44 @@ def test_run_remote_trains_scores_and_resumes(tmp_path, monkeypatch, study):
         launcher.run_remote.local({**spec, "run_id": "dist-4x-s9", "head": "no-such-head"}, "unit", "arms", source)
     failed = json.loads((tmp_path / "arm_runs/unit/dist-4x-s9/status.json").read_text())
     assert failed["state"] == "failed" and failed["error"]
+
+
+def test_ranking_head_selects_by_validation_tau_and_is_not_scored(tmp_path, monkeypatch, study):
+    import shutil
+
+    class Volume:
+        def reload(self):
+            pass
+
+        def commit(self):
+            pass
+
+    class Call:
+        object_id = "call"
+
+        def get(self):
+            return {}
+
+    request = {**study["request"], "heads": ["listmle"], "arms": ["1x"], "seeds": [0]}
+    spec = launcher.build_specs(request)[0]
+    argv = launcher.train_argv(spec, "data", "out")
+    assert spec["run_id"] == "listmle-1x-s0" and argv[argv.index("--select_best") + 1] == "val_tau"
+    dist_argv = launcher.train_argv(study["specs"][0], "data", "out")
+    assert dist_argv[dist_argv.index("--select_best") + 1] == "val_crps"
+
+    shutil.copytree(study["root"] / "arms", tmp_path / "arms")
+    sha = {arm: {s: "x" for s in ("train", "val", "test")} for arm in ("arm_1x", "arm_4x")}
+    monkeypatch.setattr(launcher, "ROOT", tmp_path)
+    monkeypatch.setattr(launcher, "volume", Volume())
+    monkeypatch.setattr(launcher, "_verify_data", lambda arms_dir, arm: {"cap": 2048, "output_sha256": sha})
+    spec = {**spec, "encoder": str(study["root"] / "enc"), "learning_rate": 2e-3, "epochs": 2}
+    result = launcher.run_remote.local(spec, "rank", "arms", {"source_sha256": "abc"})
+    run_dir = tmp_path / "arm_runs/rank/listmle-1x-s0"
+    assert result["state"] == "evaluated" and result["selection"]["criterion"] == "val_tau"
+    assert "score" in pd.read_parquet(run_dir / "test.parquet").columns and not (run_dir / "eval_test").exists()
+
+    # a study with nothing to score finishes without the comparison step
+    monkeypatch.setattr(launcher.run_remote, "spawn", lambda spec, *a: Call())
+    monkeypatch.setattr(launcher.analyze_remote, "spawn", lambda *a: pytest.fail("no analysis for ranking heads"))
+    status = launcher.study_remote.local([spec], "rank", "arms", {"source_sha256": "abc"})
+    assert status["state"] == "completed" and status["finished"] == ["listmle-1x-s0"] and "analysis" not in status

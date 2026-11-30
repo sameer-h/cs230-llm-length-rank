@@ -316,3 +316,13 @@ def test_select_best_rejects_heads_without_validation_crps(env):
         run_train(env, "listmle", "sel_bad", "--select_best", "val_crps")
     with pytest.raises(SystemExit, match="patience"):
         run_train(env, "dist", "sel_bad2", "--patience", "2")
+
+
+def test_select_best_by_validation_tau_for_a_ranking_head(env):
+    res = run_train(env, "listmle", "best_tau", "--lr", "3e-3", "--epochs", "4", "--select_best", "val_tau")
+    hist = pd.read_csv(f"{res['run_dir']}/val_history.csv")
+    sel = res["meta"]["selection"]
+    best = int(hist["kendall_tau_b"].to_numpy().argmax())
+    assert len(hist) == 4 and sel["criterion"] == "val_tau" and sel["selected_epoch"] == best + 1
+    assert sel["val_tau"] == pytest.approx(hist["kendall_tau_b"].iloc[best]) and sel["val_crps"] is None
+    assert res["meta"]["val_metrics"]["kendall_tau_b"] == pytest.approx(sel["val_tau"], abs=1e-9)
