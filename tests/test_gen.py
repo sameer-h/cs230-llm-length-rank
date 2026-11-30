@@ -564,3 +564,53 @@ def test_analyze_gen_outputs(env, tmp_path):
     assert tp["reference"]["n_gen_steady"] == targets()["test"] * 20 - first_test_chunk
     assert res["prompt_filter"]["train"]["n_dropped_too_long"] > 0
     assert json.loads((out / "gen_summary.json").read_text())["throughput"]["budget_main"] == 122_000
+
+
+def test_shards_split_the_chunks_between_workers(env, tmp_path):
+    out = tmp_path / "shards"
+    full = {p.name for p in G.chunk_paths(env["out"], "train_l1")}
+    run_gen(env, out, "--stage", "train_l1", "--shard", "0/2")
+    assert {p.name for p in G.chunk_paths(out, "train_l1")} == {n for n in full if int(n[6:11]) % 2 == 0}
+    run_gen(env, out, "--stage", "train_l1", "--shard", "1/2")
+    assert {p.name for p in G.chunk_paths(out, "train_l1")} == full and len(full) > 1
+    keys = ["prompt_hash", "rank", "sample_idx"]
+    a = G.read_stage(out, "train_l1")[keys].sort_values(keys).reset_index(drop=True)
+    b = G.read_stage(env["out"], "train_l1")[keys].sort_values(keys).reset_index(drop=True)
+    pd.testing.assert_frame_equal(a, b)
+    with pytest.raises(SystemExit, match="shard"):
+        run_gen(env, out, "--stage", "train_l1", "--shard", "2/2")
+
+
+def test_prepare_accepts_a_larger_training_design(env, tmp_path):
+    from lenrank.gen.prepare_experiment import prepare
+
+    big = tmp_path / "big"
+    run_gen(env, big, "--stage", "train_l1", "train_l4", "train_l20", "--size_scale", str(1.5 * SCALE))
+    for name in ("val", "test"):
+        shutil.copytree(env["out"] / name, big / name)
+    report = prepare(big, env["data"], tmp_path / "arms", cap=MAX_TOKENS, train_scale=1.5 * SCALE, eval_scale=SCALE)
+    assert len(pd.read_parquet(tmp_path / "arms" / "arm_1x" / "train.parquet")) == G.stage_target(G.STAGES["train_l1"], 1.5 * SCALE)
+    assert len(pd.read_parquet(tmp_path / "arms" / "arm_20x" / "train.parquet")) == 20 * G.stage_target(G.STAGES["train_l20"], 1.5 * SCALE)
+    assert len(pd.read_parquet(tmp_path / "arms" / "arm_1x" / "test.parquet")) == 20 * G.stage_target(G.STAGES["test"], SCALE)
+    assert set(report["output_sha256"]) == set(G.ARMS)
+    with pytest.raises(ValueError, match="scale"):
+        prepare(big, env["data"], tmp_path / "arms2", cap=MAX_TOKENS, train_scale=SCALE, eval_scale=SCALE)
+
+
+def test_scale_up_request_and_generation_arguments(tmp_path):
+    pytest.importorskip("modal")
+    from scripts import modal_scale_up as S
+
+    args = generate.build_parser().parse_args(S.gen_argv("/data/x", 4, "3/10"))
+    assert (args.size_scale, args.shard, args.stage, args.backend) == (4.0, "3/10", list(S.TRAIN), "vllm")
+    assert (args.max_tokens, args.max_prompt_tokens, args.max_model_len, args.seed, args.chunk_gens) == (2048, 2048, 4096, 0, 4000)
+    assert generate.build_parser().parse_args(S.gen_argv("/data/x", 4)).shard is None
+    path = tmp_path / "request.json"
+    path.write_text(json.dumps({"actions": ["measure_cost", "generate"]}))
+    request = S.load_request(path)
+    assert (request["gen_name"], request["arms_name"], request["size_scale"], request["shards"]) == ("qwen_gen_x4", "qwen_arms_v2", 4.0, 10)
+    for bad in ({"actions": []}, {"actions": ["train"]}, {"actions": ["generate"], "gen_name": "qwen_gen"},
+                {"actions": ["generate"], "arms_name": "a/b"}):
+        path.write_text(json.dumps(bad))
+        with pytest.raises(ValueError):
+            S.load_request(path)
