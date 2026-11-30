@@ -45,7 +45,8 @@ image = (modal.Image.debian_slim(python_version="3.11")
                       "scikit-learn>=1.3", "matplotlib>=3.7", "tqdm>=4.65")
          .add_local_python_source("lenrank"))
 ROOT = Path("/data")
-HEADS = ("dist", "l1", "gaussian", "tie")  # losses of lenrank.train that log validation CRPS
+HEADS = ("dist", "l1", "gaussian", "tie", "listmle")
+RANK_HEADS = ("listmle",)  # scores only: epochs are picked by validation tau and there is no CRPS to report
 ARMS = ("arm_1x", "arm_4x", "arm_20x")
 MODEL_TAG = "qwen2.5-1.5b-instruct"
 # Hyperparameters shared by every run: the milestone's settings (scripts/run_milestone.sh) with the
@@ -119,7 +120,7 @@ def train_argv(spec: dict, data_dir: str | Path, out_dir: str | Path) -> list[st
             "--weight_decay", str(spec["weight_decay"]), "--warmup_frac", str(spec["warmup_frac"]),
             "--grad_clip", str(spec["grad_clip"]), "--epochs", str(spec["epochs"]), "--seed", str(spec["seed"]),
             "--precision", spec["precision"], "--cap", str(spec["cap"]), "--n_bins", str(spec["n_bins"]),
-            "--select_best", "val_crps", "--patience", str(spec["patience"]),
+            "--select_best", "val_tau" if spec["head"] in RANK_HEADS else "val_crps", "--patience", str(spec["patience"]),
             "--run_name", spec["run_id"], "--out_dir", str(out_dir), "--no_progress"]
     if spec["max_train"] is not None:
         argv += ["--max_train", str(spec["max_train"])]
@@ -180,7 +181,7 @@ def run_remote(spec: dict, study: str, arms_name: str, source: dict) -> dict:
 
     try:
         result = train.main(train_argv(spec, arms_dir / spec["arm"], scratch), on_epoch_complete=publish_progress)
-        for split in ("val", "test"):
+        for split in () if spec["head"] in RANK_HEADS else ("val", "test"):
             eval_dist.main(["--preds_dir", str(scratch), "--runs", name, "--split", split,
                             "--cap", str(spec["cap"]), "--out_dir", str(scratch / name / f"eval_{split}")])
         shutil.copytree(scratch / name, run_dir, dirs_exist_ok=True, ignore=shutil.ignore_patterns("epochs"))
@@ -242,10 +243,14 @@ def study_remote(specs: list[dict], study: str, arms_name: str, source: dict, in
             save()
         if not status["finished"]:
             raise RuntimeError("every run failed")
+        done = "completed" if not status["failures"] else "completed_with_failures"
+        if all(spec["head"] in RANK_HEADS for spec in specs):
+            save(state=done)
+            return status
         analysis = analyze_remote.spawn(study, specs[0]["cap"], tuple(include))
         save(state="analyzing", analysis_call=analysis.object_id)
         result = analysis.get()
-        save(state="completed" if not status["failures"] else "completed_with_failures", analysis=result["analysis"])
+        save(state=done, analysis=result["analysis"])
     except BaseException as exc:
         save(state="failed", error=f"{type(exc).__name__}: {exc}"[:500])
         raise
