@@ -644,6 +644,14 @@ def run(args, on_chunk_complete: Callable[[Path], None] | None = None) -> dict:
         ranges = chunk_ranges(n_run, settings["chunk_prompts"])
         todo = [k for k, (r0, r1) in enumerate(ranges)
                 if not chunk_complete(chunk_path(out_dir, name, k), r0, r1, st, cfg["settings_hash"])]
+        if getattr(args, "shard", None):  # parallel workers: this one takes chunks k with k % n == i
+            try:
+                shard, n_shards = (int(v) for v in str(args.shard).split("/"))
+            except ValueError:
+                shard, n_shards = -1, 0
+            if not 0 <= shard < n_shards:
+                raise SystemExit(f"[gen] --shard must be i/n with 0 <= i < n, got {args.shard}")
+            todo = [k for k in todo if k % n_shards == shard]
         plan.append({"stage": st, "settings": settings, "hash": cfg["settings_hash"], "n_run": n_run,
                      "ranges": ranges, "todo": todo})
         log(f"{name}: {n_run:,} prompts x {st.n_samples} sample{'s' * (st.n_samples > 1)} in {len(ranges)} chunk{'s' * (len(ranges) != 1)} of "
@@ -777,6 +785,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="generations per output chunk; chunk_prompts = ceil(chunk_gens / samples per prompt)")
     p.add_argument("--chunk_prompts", type=int, default=None, help="prompts per chunk (overrides --chunk_gens)")
     p.add_argument("--limit_prompts", type=int, default=None, help="cap every stage at this many prompts (smoke tests)")
+    p.add_argument("--shard", default=None,
+                   help="i/n: write only chunks whose index k has k %% n == i, so n workers can share one --out_dir "
+                        "(build the prompt list once before starting them)")
     p.add_argument("--size_scale", type=float, default=1.0,
                    help="scale all stage sizes (rounded up), keeping the nesting; for rehearsals and tests")
     p.add_argument("--seed", type=int, default=0)
