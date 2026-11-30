@@ -1,8 +1,8 @@
 {
   "action": "launch",
-  "study": "arms-v2-tie",
-  "heads": ["tie"],
-  "arms": ["20x"],
+  "study": "ltr-v2",
+  "heads": ["listmle"],
+  "arms": ["1x"],
   "seeds": [0, 1, 2],
   "epochs": 6,
   "patience": 3,
