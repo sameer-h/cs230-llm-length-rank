@@ -24,6 +24,7 @@ the same quantile columns as the distribution head; val_history.csv adds val_crp
 --select_best val_crps evaluates validation after every epoch, keeps the weights of the epoch
 with the lowest validation CRPS and writes the predictions, model.pt and the final metrics from
 those weights (meta.json records the choice under "selection"); --patience stops early.
+--select_best val_tau does the same with the highest validation Kendall tau, for ranking heads.
 
 Distribution head (--loss dist): the head outputs probabilities over --n_bins length bins
 (log-spaced finite bins over [1, --cap) plus an overflow bin, see lenrank.dist) trained with
@@ -514,11 +515,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--log_every", type=int, default=50)
     p.add_argument("--eval_every_steps", type=int, default=None)
     p.add_argument("--eval_every_epoch", action="store_true", help="evaluate validation at each complete epoch")
-    p.add_argument("--select_best", default="none", choices=["none", "val_crps"],
+    p.add_argument("--select_best", default="none", choices=["none", "val_crps", "val_tau"],
                    help="val_crps: keep the weights of the complete epoch with the lowest validation CRPS and write "
-                        "the final predictions from them (dist, gaussian, tie and l1; implies --eval_every_epoch)")
+                        "the final predictions from them (dist, gaussian, tie and l1; implies --eval_every_epoch). "
+                        "val_tau: the same with the highest validation Kendall tau (any head)")
     p.add_argument("--patience", type=int, default=None,
-                   help="with --select_best: stop once this many epochs in a row have not improved validation CRPS")
+                   help="with --select_best: stop once this many epochs in a row have not improved the validation score")
     p.add_argument("--bench_bs1", type=int, default=200, help="single-prompt latency passes (0 to skip)")
     p.add_argument("--save_model", action="store_true")
     p.add_argument("--validation_only", action="store_true", help="do not load or evaluate the test split")
@@ -543,7 +545,7 @@ def main(argv: Sequence[str] | None = None, on_epoch_complete: Callable[[int], b
         raise ValueError("resuming requires a checkpoint path")
     args = parse_args(argv)
     if args.select_best != "none":
-        if "val_crps" not in val_history_columns(args.loss):
+        if args.select_best == "val_crps" and "val_crps" not in val_history_columns(args.loss):
             raise SystemExit(f"[train] --select_best {args.select_best} needs a head that logs val_crps, not {args.loss}")
         if args.max_eval is not None:
             raise SystemExit("[train] --select_best scores the full validation split; drop --max_eval")
@@ -876,7 +878,9 @@ def main(argv: Sequence[str] | None = None, on_epoch_complete: Callable[[int], b
                 save_epoch_model(run_dir / "epochs" / f"epoch-{epoch + 1:04d}" / "model.pt",
                                  {**model_payload(), "epoch": epoch + 1, "step": step})
             if args.select_best != "none":
-                value = float(val_history[-1]["val_crps"])
+                # lower is better: validation CRPS, or minus Kendall's tau for --select_best val_tau
+                value = (float(val_history[-1]["val_crps"]) if args.select_best == "val_crps"
+                         else -float(val_history[-1]["kendall_tau_b"]))
                 if value < best["value"]:
                     best = {"value": value, "epoch": epoch + 1, "step": step,
                             "state": {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}}
@@ -899,7 +903,7 @@ def main(argv: Sequence[str] | None = None, on_epoch_complete: Callable[[int], b
                 stopped_early = step < total_steps
                 break
             if args.patience is not None and epoch + 1 - best["epoch"] >= args.patience:
-                print(f"[train] no validation CRPS improvement for {args.patience} epochs; stopping after epoch {epoch + 1}")
+                print(f"[train] no validation improvement for {args.patience} epochs; stopping after epoch {epoch + 1}")
                 stopped_early = step < total_steps
                 break
 
@@ -912,7 +916,7 @@ def main(argv: Sequence[str] | None = None, on_epoch_complete: Callable[[int], b
     selected = best["state"] is not None
     if selected:
         model.load_state_dict(best["state"])
-        print(f"[train] selected epoch {best['epoch']} (step {best['step']}, val CRPS {best['value']:.4f})")
+        print(f"[train] selected epoch {best['epoch']} (step {best['step']}, {args.select_best} {abs(best['value']):.4f})")
     empty_cache(device)
     pred_kw = dict(postprocess=postprocess, out_dim=out_dim, progress=progress)
     val_out, val_infer_ex_s = predict(model, val_ds, collator, device, amp_dtype, eval_bs, desc="val", **pred_kw)
@@ -1002,7 +1006,8 @@ def main(argv: Sequence[str] | None = None, on_epoch_complete: Callable[[int], b
         "steps_per_epoch": steps_per_epoch,
         "stopped_early": stopped_early,
         "selection": ({"criterion": args.select_best, "selected_epoch": best["epoch"], "selected_step": best["step"],
-                       "val_crps": best["value"], "patience": args.patience,
+                       "val_crps": best["value"] if args.select_best == "val_crps" else None,
+                       "val_tau": -best["value"] if args.select_best == "val_tau" else None, "patience": args.patience,
                        "epochs_run": round(step / steps_per_epoch, 4)} if selected else None),
         "warmup_steps": warmup_steps,
         "eval_batch_size": eval_bs,
