@@ -69,21 +69,34 @@ def test_cells_cover_the_grid(study):
     assert len({json.dumps(c, sort_keys=True) for c in cells}) == len(cells)
 
 
+def test_simulation_seeds_can_start_anywhere(study):
+    _, request, cells, _ = study
+    later = ss.build_cells({**request, "sim_seed_start": 100})
+    assert len(later) == len(cells) and {c["sim_seed"] for c in later} == {100, 101}
+
+
 def test_request_validation(study):
     _, request, _, _ = study
-    for bad in ({"loads": [1.0]}, {"slots": [0]}, {"ours": "nope"}, {"sim_seeds": 0}, {"slack": [0]}, {"extra": 1}):
+    assert ss.build_cells({**request, "charge": "queue"})
+    for bad in ({"loads": [1.0]}, {"slots": [0]}, {"ours": "nope"}, {"sim_seeds": 0}, {"slack": [0]}, {"extra": 1},
+                {"charge": "sometimes"}):
         with pytest.raises(ValueError):
             ss.build_cells({**request, **bad})
 
 
 def test_every_policy_runs_in_every_cell(study):
     _, request, cells, rows = study
-    want = {"fcfs", "l1", "l1_preempt", "mean64", "gittins", "gittins_nocharge", "gittins_gaussian_1x",
+    want = {"fcfs", "l1", "l1_preempt", "mean64", "gittins", "gittins_nocharge", "gittins_owncharge",
+            "gittins_queuecharge", "gittins_gaussian_1x",
             "gittins_tie_20x", "fair_S1", "fair_S4", "tie_tau300", "tie_tau1200", "ltr_plain", "ltr_w4000_q500",
             "oracle_sjf", "oracle_srpt"}
     assert set(rows["policy"]) == want
     assert len(rows) == len(want) * len(cells)
-    assert rows[["mean_latency", "p90_latency", "mean_slowdown"] + [f"slow_d{d}" for d in range(10)]].notna().all().all()
+    assert rows[["mean_latency", "p90_latency", "mean_slowdown", "p99_slowdown", "share_over_line"]
+                + [f"slow_d{d}" for d in range(10)]].notna().all().all()
+    assert rows["share_over_line"].between(0, 1).all()
+    fcfs, srpt = (rows[rows["policy"] == p]["share_over_line"].mean() for p in ("fcfs", "oracle_srpt"))
+    assert srpt < fcfs
     assert (rows["mean_slowdown"] >= 1 - 1e-9).all()
 
 
@@ -97,6 +110,21 @@ def test_workload_hits_the_requested_load(study):
         assert sorted(w["rows"].tolist()) == list(range(len(preds["frame"])))
     again = ss.make_workload(preds["frame"], cells[0])
     np.testing.assert_array_equal(again["arrivals"], ss.make_workload(preds["frame"], cells[0])["arrivals"])
+
+
+def test_charge_setting_picks_the_main_rule(study):
+    root, request, cells, _ = study
+    preds = ss.load_predictors(root, request["runs"], 0)
+    work = ss.make_workload(preds["frame"], cells[0])
+    load = ss.build_policies(preds, work, cells[0], request)
+    queue = ss.build_policies(preds, work, cells[0], {**request, "charge": "queue"})
+    scale = 1.0 / (1.0 - cells[0]["rho"])
+    assert (load["gittins"].charge, load["gittins"].charge_scale) == ("queue", pytest.approx(scale))
+    assert (load["gittins_queuecharge"].charge, load["gittins_queuecharge"].charge_scale) == ("queue", 1.0)
+    assert load["l1_preempt"].charge_scale == load["oracle_srpt"].charge_scale == pytest.approx(scale)
+    assert load["fair_S1"].charge_scale == pytest.approx(scale) and load["ltr_plain"].charge == "none"
+    assert queue["gittins"].charge_scale == 1.0 and "gittins_loadcharge" in queue and "gittins_queuecharge" not in queue
+    assert queue["gittins_loadcharge"].charge_scale == pytest.approx(scale)
 
 
 def test_orderings_that_must_hold(study):

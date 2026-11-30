@@ -16,9 +16,14 @@ from lenrank.sim.simulator import simulate_queue
 # --------------------------------------------------------------------------------------
 # Slow reference: integer time steps, one decision per step
 # --------------------------------------------------------------------------------------
-def reference(arr, length, n_slots, rank, preemptive, prompt=None, cost=0, charge=False,
-              pick=None):
-    """Unit-step simulator for integer inputs. `rank(j, age, setup)`; lower runs first."""
+def reference(arr, length, n_slots, rank, preemptive, prompt=None, cost=0, charge="none",
+              pick=None, commit=None, scale=1):
+    """Unit-step simulator for integer inputs. `rank(j, age, setup)`; lower runs first.
+
+    charge: what a challenger pays for the recompute its preemption would cause ("none", "own":
+    once, "queue": once per waiting request per slot). commit(j, age, setup): optional second
+    ordering of the waiting requests; its first request is also considered as a challenger.
+    """
     n = len(arr)
     prompt = [0] * n if prompt is None else prompt
     age, setup = [0] * n, [cost * prompt[j] for j in range(n)]
@@ -48,7 +53,13 @@ def reference(arr, length, n_slots, rank, preemptive, prompt=None, cost=0, charg
         while preemptive and waiting:
             i = min(waiting, key=lambda q: (rank(q, age[q], setup[q]), seq[q]))
             v = max(running, key=lambda q: (rank(q, age[q], setup[q]), q))
-            extra = cost * (prompt[v] + age[v]) if charge else 0
+            if not rank(i, age[i], setup[i]) < rank(v, age[v], setup[v]):
+                break
+            extra = cost * (prompt[v] + age[v]) * {"none": 0, "own": 1, "queue": scale * len(waiting) / n_slots}[charge]
+            if commit is not None and extra > 0:
+                other = min(waiting, key=lambda q: (commit(q, age[q], setup[q]), seq[q]))
+                if rank(other, age[other], setup[other] + extra) < rank(i, age[i], setup[i] + extra):
+                    i = other
             if not rank(i, age[i], setup[i] + extra) < rank(v, age[v], setup[v]):
                 break
             running.remove(v)
@@ -76,6 +87,15 @@ def integer_workload(seed, n=60, horizon=150, max_len=12):
     arr = np.sort(rng.integers(0, horizon, n))
     length = rng.integers(1, max_len + 1, n)
     prompt = rng.integers(1, 6, n)
+    return arr, length, prompt
+
+
+def mixed_workload(seed, n=60, load=0.8):
+    """Mostly short requests with a few long ones, so that preemption pays even when it is charged."""
+    rng = np.random.default_rng(seed)
+    length = np.where(rng.random(n) < 0.2, rng.integers(100, 400, n), rng.integers(1, 12, n))
+    arr = np.sort(rng.integers(0, int(n * length.mean() / load), n))
+    prompt = rng.integers(1, 4, n)
     return arr, length, prompt
 
 
@@ -108,13 +128,13 @@ def test_srpt_matches_reference(n_slots, seed):
     np.testing.assert_array_equal(res.preemptions, want_pre)
 
 
-@pytest.mark.parametrize("charge", [False, True])
+@pytest.mark.parametrize("charge", ["none", "own", "queue"])
 @pytest.mark.parametrize("n_slots", [1, 2])
 def test_recompute_cost_matches_reference(charge, n_slots):
-    arr, length, prompt = integer_workload(5, horizon=700, max_len=60)
+    arr, length, prompt = mixed_workload(5)
     rank = lambda j, age, setup: max(length[j] - age, 0) + setup
     want, want_pre = reference(arr, length, n_slots, rank, True, prompt=prompt, cost=1, charge=charge)
-    res = bt.simulate(arr, length, bt.Remaining(length, charge_switch=charge), n_slots=n_slots,
+    res = bt.simulate(arr, length, bt.Remaining(length, charge=charge), n_slots=n_slots,
                       prompt_len=prompt, prefill_cost=1.0)
     np.testing.assert_allclose(res.completion, want)
     np.testing.assert_array_equal(res.preemptions, want_pre)
@@ -204,6 +224,13 @@ def test_gittins_point_mass_is_remaining_size():
     assert table.rank(0, 5.0, setup=2.0) == pytest.approx(5.0)
 
 
+def test_gittins_mean_left():
+    table = gt.GittinsTable(np.array([[0.5, 0.25, 0.25]]), np.array([2.0, 4.0, 8.0]), floor=0.0)
+    assert table.mean_left(0, 0.0) == pytest.approx(4.0)
+    assert table.mean_left(0, 3.0) == pytest.approx(3.0)  # 4 or 8, equally likely
+    assert table.mean_left(0, 8.0) == 0.0
+
+
 def test_gittins_two_point_value():
     # half the jobs end at 1, half at 10: stopping at 1 costs 1 for a 1/2 chance
     table = gt.GittinsTable(np.array([[0.5, 0.5]]), np.array([1.0, 10.0]), floor=0.0)
@@ -232,18 +259,42 @@ def test_gittins_survives_a_job_outside_its_prediction():
 
 
 @pytest.mark.parametrize("n_slots", [1, 2])
-@pytest.mark.parametrize("cost", [0, 1])
-def test_gittins_schedule_matches_reference(n_slots, cost):
+def test_scaled_queue_charge_matches_reference(n_slots):
+    arr, length, prompt = mixed_workload(8, load=0.9)
+    rank = lambda j, age, setup: max(length[j] - age, 0) + setup
+    want, want_pre = reference(arr, length, n_slots, rank, True, prompt=prompt, cost=1, charge="queue", scale=3)
+    policy = bt.Remaining(length, charge="queue", charge_scale=3.0)
+    res = bt.simulate(arr, length, policy, n_slots=n_slots, prompt_len=prompt, prefill_cost=1.0)
+    np.testing.assert_allclose(res.completion, want)
+    np.testing.assert_array_equal(res.preemptions, want_pre)
+    plain = bt.simulate(arr, length, bt.Remaining(length, charge="queue"), n_slots=n_slots, prompt_len=prompt,
+                        prefill_cost=1.0)
+    assert 0 < res.preemptions.sum() < plain.preemptions.sum()
+
+
+def test_queue_charge_preempts_less_when_the_queue_is_long():
+    arr, length, prompt = mixed_workload(6, n=300)
+    runs = {c: bt.simulate(arr, length, bt.Remaining(length, charge=c), prompt_len=prompt, prefill_cost=1.0)
+            for c in ("none", "own", "queue")}
+    assert runs["queue"].preemptions.sum() < runs["own"].preemptions.sum() < runs["none"].preemptions.sum()
+    assert runs["queue"].recompute_time < runs["own"].recompute_time < runs["none"].recompute_time
+
+
+@pytest.mark.parametrize("n_slots", [1, 2])
+@pytest.mark.parametrize("cost,charge", [(0, "queue"), (1, "own"), (1, "queue")])
+def test_gittins_schedule_matches_reference(n_slots, cost, charge):
     rng = np.random.default_rng(4)
-    arr, length, prompt = integer_workload(11, n=50, horizon=120, max_len=16)
-    x = np.array([1.0, 2.0, 4.0, 8.0, 16.0])
+    arr, length, prompt = mixed_workload(11, n=50)
+    x = np.array([2.0, 8.0, 32.0, 128.0, 512.0])
     probs = rng.dirichlet(np.full(5, 0.6), size=7)
     which = rng.integers(0, 7, len(arr))
     table = gt.GittinsTable(probs, x, floor=0.0)
     # the table's own rank, so that requests with equal ranks tie the same way in both
     rank = lambda j, age, setup: table.rank(which[j], age, setup)
-    want, want_pre = reference(arr, length, n_slots, rank, True, prompt=prompt, cost=cost, charge=True)
-    policy = bt.Gittins(table, which)
+    commit = lambda j, age, setup: table.mean_left(which[j], age) + setup
+    want, want_pre = reference(arr, length, n_slots, rank, True, prompt=prompt, cost=cost, charge=charge,
+                               commit=commit)
+    policy = bt.Gittins(table, which, charge=charge)
     res = bt.simulate(arr, length, policy, n_slots=n_slots, prompt_len=prompt, prefill_cost=float(cost))
     np.testing.assert_allclose(res.completion, want)
     np.testing.assert_array_equal(res.preemptions, want_pre)
@@ -282,6 +333,20 @@ def test_deadline_rescues_a_starved_job():
     # it must start by the time its remaining work just fits, and is never preempted after
     assert fair.completion[0] <= deadline[0] + 1.0 + 1e-9
     assert fair.completion[0] < plain.completion[0]
+
+
+def test_deadline_protection_ends_at_the_predicted_p90():
+    arr, length = _starving_workload(1.05)
+    deadline = arr + 3.0 * length
+    trusted = bt.simulate(arr, length, bt.Deadline(bt.Remaining(length), deadline, p90=length))
+    # the long request claims to need 10 units: once urgent it is protected for what is left of
+    # those 10, then it is an ordinary request again and the short ones preempt it
+    p90 = length.copy()
+    p90[0] = 10.0
+    res = bt.simulate(arr, length, bt.Deadline(bt.Remaining(length), deadline, p90=p90))
+    assert trusted.preemptions[0] < res.preemptions[0]
+    assert res.completion[0] > trusted.completion[0] + 100
+    assert np.isfinite(res.completion).all()
 
 
 def test_far_deadlines_change_nothing():
