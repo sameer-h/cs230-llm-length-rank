@@ -103,6 +103,16 @@ class GittinsTable:
         k = bisect_right(self._x, age)
         return self._x[k] if k < len(self._x) else math.inf
 
+    def mean_left(self, i: int, age: float) -> float:
+        """Expected tokens still to come for a request that has produced `age` tokens."""
+        k = bisect_right(self._x, age)
+        if k >= len(self._x):
+            return 0.0
+        alive = self.tail[i, k]
+        if alive <= 0:
+            return self._x[k] - age
+        return float((self.head[i, -1] - self.head[i, k]) / alive) - age
+
     def rank(self, i: int, age: float, setup: float = 0.0) -> float:
         k = bisect_right(self._x, age)
         if k >= len(self._x):

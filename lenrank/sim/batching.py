@@ -8,13 +8,27 @@ produced before it produces the next one. With one slot, no preemption and no pr
 the single-server queue of lenrank.sim.simulator, and it reproduces that simulator exactly.
 
 A policy gives every request a rank; lower runs first. Ranks must not rise while a request
-runs, except at the ages the policy asks to be reviewed (`next_review`). Two optional
-mechanisms sit on top:
+runs, except at the ages the policy asks to be reviewed (`next_review`). A preemptive policy
+lets the best waiting request (the challenger) take the slot of the worst running one when its
+rank is lower. Preemption is not free, so the challenger's rank can be charged for the recompute
+it would cause, by adding to its setup (`charge`):
+
+    "none"   nothing
+    "own"    the victim's recompute time
+    "queue"  the victim's recompute time once per waiting request per slot, since the extra
+             work delays every request that is waiting for a slot; `charge_scale` multiplies
+             it (1 / (1 - load) also counts the requests that arrive before the queue drains)
+
+With a charge, a second waiting request is also considered as challenger when the policy
+defines `commit` (an ordering by expected work to completion): a large charge favours requests
+that are sure to finish over requests with a small chance of finishing soon.
+
+Two optional mechanisms sit on top:
 
 * escalation: a waiting request becomes urgent at a time the policy chooses. Urgent requests
   run before all others, take the slot of the worst non-urgent request if no slot is free, and
-  are not preempted. `Deadline` uses this for the fairness deadline and `StarvationGuard` for
-  the starvation counter of Fu et al. (2024).
+  are not preempted until their urgency budget (slot time) is used up. `Deadline` uses this for
+  the fairness deadline and `StarvationGuard` for the starvation counter of Fu et al. (2024).
 * scan: a policy with a `pick` method chooses among the waiting requests each time a slot
   frees up (non-preemptive). `TieScore` uses this because its score depends on the queue.
 
@@ -43,11 +57,15 @@ class SimResult:
 # --------------------------------------------------------------------------------------
 # Policies
 # --------------------------------------------------------------------------------------
+CHARGES = ("none", "own", "queue")
+
+
 class Policy:
     preemptive = False
-    charge_switch = False  # charge a challenger for the recompute its preemption would cause
+    charge = "none"
+    charge_scale = 1.0
     escalates = False
-    quantum = INF  # slot time an escalated request keeps its urgency
+    commit = None
     pick = None
 
     def rank(self, j: int, age: float, setup: float) -> float:
@@ -65,6 +83,10 @@ class Policy:
 
     def urgent_key(self, j: int) -> float:
         return 0.0
+
+    def urgent_budget(self, j: int, age: float, setup: float) -> float:
+        """Slot time an escalated request stays urgent."""
+        return INF
 
 
 class Static(Policy):
@@ -85,9 +107,11 @@ class Remaining(Policy):
 
     preemptive = True
 
-    def __init__(self, size, charge_switch: bool = False):
+    def __init__(self, size, charge: str = "none", charge_scale: float = 1.0):
+        if charge not in CHARGES:
+            raise ValueError(f"charge must be one of {CHARGES}")
         self.size = np.asarray(size, dtype=np.float64).reshape(-1).tolist()
-        self.charge_switch = charge_switch
+        self.charge, self.charge_scale = charge, float(charge_scale)
 
     def rank(self, j, age, setup):
         left = self.size[j] - age
@@ -100,13 +124,18 @@ class Gittins(Policy):
 
     preemptive = True
 
-    def __init__(self, table, index, charge_switch: bool = True):
+    def __init__(self, table, index, charge: str = "queue", charge_scale: float = 1.0):
+        if charge not in CHARGES:
+            raise ValueError(f"charge must be one of {CHARGES}")
         self.table = table
         self.index = np.asarray(index, dtype=np.int64).reshape(-1).tolist()
-        self.charge_switch = charge_switch
+        self.charge, self.charge_scale = charge, float(charge_scale)
 
     def rank(self, j, age, setup):
         return self.table.rank(self.index[j], age, setup)
+
+    def commit(self, j, age, setup):
+        return self.table.mean_left(self.index[j], age) + setup
 
     def next_review(self, j, age):
         return self.table.next_review(self.index[j], age)
@@ -115,14 +144,17 @@ class Gittins(Policy):
 class Deadline(Policy):
     """Adds a completion deadline to a preemptive policy. A request becomes urgent when its
     predicted remaining work (setup plus what is left of its predicted 90th percentile) no
-    longer fits before its deadline; urgent requests run earliest deadline first."""
+    longer fits before its deadline; urgent requests run earliest deadline first. The protection
+    covers that predicted work only: a request that runs past its predicted 90th percentile is an
+    ordinary request again and is never urgent a second time."""
 
     escalates = True
 
     def __init__(self, base: Policy, deadline, p90):
         self.base = base
         self.preemptive = base.preemptive
-        self.charge_switch = base.charge_switch
+        self.charge, self.charge_scale = base.charge, base.charge_scale
+        self.commit = base.commit
         self.deadline = np.asarray(deadline, dtype=np.float64).reshape(-1).tolist()
         self.p90 = np.asarray(p90, dtype=np.float64).reshape(-1).tolist()
         self.rank = base.rank
@@ -130,13 +162,16 @@ class Deadline(Policy):
 
     def escalation(self, j, age, setup, since):
         left = self.p90[j] - age
-        return self.deadline[j] - setup - (left if left > 0 else 0.0)
+        return self.deadline[j] - setup - left if left > 1e-6 else INF
 
     def running_escalation(self, j, age, setup):
         return self.escalation(j, age, setup, 0.0)
 
     def urgent_key(self, j):
         return self.deadline[j]
+
+    def urgent_budget(self, j, age, setup):
+        return setup + max(self.p90[j] - age, 0.0)
 
 
 class StarvationGuard(Policy):
@@ -149,7 +184,8 @@ class StarvationGuard(Policy):
     def __init__(self, base: Policy, starve_after: float, quantum: float):
         self.base = base
         self.preemptive = base.preemptive
-        self.charge_switch = base.charge_switch
+        self.charge, self.charge_scale = base.charge, base.charge_scale
+        self.commit = base.commit
         self.starve_after = float(starve_after)
         self.quantum = float(quantum)
         self.rank = base.rank
@@ -160,6 +196,9 @@ class StarvationGuard(Policy):
 
     def urgent_key(self, j):
         return self.base.rank(j, 0.0, 0.0)
+
+    def urgent_budget(self, j, age, setup):
+        return self.quantum
 
 
 class TieScore(Policy):
@@ -213,7 +252,8 @@ def simulate(arrivals, lengths, policy: Policy, n_slots: int = 1, prompt_len=Non
     ev_time, ev_kind, ev_age = [INF] * n, [0] * n, [0.0] * n
     completion = np.full(n, np.nan)
     preemptions = np.zeros(n, dtype=np.int64)
-    normal, hurry, timers, running, listed = [], [], [], [], []
+    normal, committed, hurry, timers, running, listed = [], [], [], [], [], []
+    second = policy.commit is not None and policy.charge != "none" and cost > 0
     scan = policy.pick is not None
     state = {"seq": 0, "waiting": 0, "busy": 0.0, "setup": 0.0}
     rank, next_review = policy.rank, policy.next_review
@@ -228,11 +268,13 @@ def simulate(arrivals, lengths, policy: Policy, n_slots: int = 1, prompt_len=Non
         when = policy.escalation(j, age[j], setup[j], now) if policy.escalates else INF
         if when <= now:
             urgent[j] = True
-            budget[j] = policy.quantum
+            budget[j] = policy.urgent_budget(j, age[j], setup[j])
         if urgent[j]:
             heapq.heappush(hurry, (policy.urgent_key(j), state["seq"], j, version[j]))
             return
         heapq.heappush(normal, (rank(j, age[j], setup[j]), state["seq"], j, version[j]))
+        if second:
+            heapq.heappush(committed, (policy.commit(j, age[j], setup[j]), state["seq"], j, version[j]))
         if when < INF:
             heapq.heappush(timers, (when, state["seq"], j, version[j]))
 
@@ -303,6 +345,8 @@ def simulate(arrivals, lengths, policy: Policy, n_slots: int = 1, prompt_len=Non
                 sync(j, now)
                 if policy.escalates and now >= policy.running_escalation(j, age[j], setup[j]):
                     urgent[j] = True
+                    budget[j] = policy.urgent_budget(j, age[j], setup[j])
+                    plan(j)
                     continue
                 r = bound[j] = rank(j, age[j], setup[j])
                 if r > worst or (r == worst and j > victim):
@@ -312,10 +356,20 @@ def simulate(arrivals, lengths, policy: Policy, n_slots: int = 1, prompt_len=Non
             i = entry[2]
             if not hurried:
                 mine = entry[0]
-                if policy.charge_switch and cost > 0:
-                    mine = rank(i, age[i], setup[i] + cost * (prompt[victim] + age[victim]))
                 if not mine < worst:
                     return
+                extra = cost * (prompt[victim] + age[victim])
+                if policy.charge == "queue":
+                    extra *= policy.charge_scale * state["waiting"] / n_slots
+                if policy.charge != "none" and extra > 0:
+                    mine = rank(i, age[i], setup[i] + extra)
+                    other = top(committed) if second else None
+                    if other is not None and other[2] != i:
+                        theirs = rank(other[2], age[other[2]], setup[other[2]] + extra)
+                        if theirs < mine:
+                            i, mine = other[2], theirs
+                    if not mine < worst:
+                        return
             running.remove(victim)
             setup[victim] = cost * (prompt[victim] + age[victim])
             preemptions[victim] += 1
@@ -346,7 +400,7 @@ def simulate(arrivals, lengths, policy: Policy, n_slots: int = 1, prompt_len=Non
         while timer is not None and timer[0] <= now:
             heapq.heappop(timers)
             j = timer[2]
-            urgent[j], budget[j] = True, policy.quantum
+            urgent[j], budget[j] = True, policy.urgent_budget(j, age[j], setup[j])
             version[j] += 1
             state["seq"] += 1
             heapq.heappush(hurry, (policy.urgent_key(j), state["seq"], j, version[j]))
