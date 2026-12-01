@@ -86,3 +86,31 @@ def test_failed_cells_are_reported(setup, monkeypatch):
     monkeypatch.setattr(launcher.cell_remote, "map", broken_map)
     status = launcher.study_remote.local(request, {"source_sha256": "abc"})
     assert status["state"] == "completed_with_failures" and status["done"] == 3 and len(status["failures"]) == 1
+
+
+def test_study_can_wait_for_predictors_that_are_still_training(setup, monkeypatch):
+    root, request, calls = setup
+    status_file = root / "arm_studies" / "unit" / "status.json"
+    status_file.parent.mkdir(parents=True)
+    status_file.write_text(json.dumps({"state": "running"}))
+    seen = []
+
+    class LateVolume(Volume):
+        def reload(self):
+            seen.append(len(calls))
+            if len(seen) == 3:
+                status_file.write_text(json.dumps({"state": "completed"}))
+
+    monkeypatch.setattr(launcher, "volume", LateVolume())
+    monkeypatch.setattr(launcher, "WAIT_POLL_S", 0.0)
+    status = launcher.study_remote.local(request, {"source_sha256": "abc"}, {"studies": ["unit"], "hours": 1})
+    assert status["state"] == "completed" and seen[:3] == [0, 0, 0] and len(calls) == 4
+
+    path = root / "request.json"
+    path.write_text(json.dumps({**request, "wait_for": {"studies": ["unit"], "hours": 2}}))
+    plain, wait = launcher.split_wait(launcher.load_request(path))
+    assert plain == request and wait == {"studies": ["unit"], "hours": 2}
+    assert launcher.split_wait(dict(request)) == (request, None)
+    path.write_text(json.dumps({**request, "wait_for": {"studies": ["a/b"], "hours": 2}}))
+    with pytest.raises(ValueError):
+        launcher.load_request(path)

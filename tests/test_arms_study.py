@@ -393,3 +393,23 @@ def test_study_coordinator_waits_for_arms_that_are_still_being_built(tmp_path, m
     path.write_text(json.dumps({**study["request"], "wait_hours": -1}))
     with pytest.raises(ValueError, match="wait_hours"):
         launcher.load_request(path)
+
+
+def test_analysis_can_wait_for_studies_that_are_still_running(tmp_path, monkeypatch):
+    done = []
+
+    class Volume:
+        def reload(self):
+            for name in ("main", "extra"):
+                (tmp_path / "arm_studies" / name).mkdir(parents=True, exist_ok=True)
+                (tmp_path / "arm_studies" / name / "status.json").write_text(json.dumps({"state": "completed"}))
+
+        def commit(self):
+            pass
+
+    monkeypatch.setattr(launcher, "ROOT", tmp_path)
+    monkeypatch.setattr(launcher, "volume", Volume())
+    monkeypatch.setattr(launcher, "WAIT_POLL_S", 0.0)
+    monkeypatch.setattr(launcher.analyze_remote, "remote", lambda study, cap, include: done.append((study, cap, include)) or {"runs": 30})
+    assert launcher.analyze_later_remote.local("main", 2048, ("extra",), 1.0) == {"runs": 30}
+    assert done == [("main", 2048, ("extra",))]
