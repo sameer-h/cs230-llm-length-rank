@@ -224,6 +224,16 @@ def analyze_remote(study: str, cap: float = 2048, include: tuple[str, ...] = ())
     return {"analysis": str(final), "runs": int(len(result["per_run"]))}
 
 
+@app.function(image=image, cpu=0.25, timeout=24 * 60 * 60, volumes={"/data": volume})
+def analyze_later_remote(study: str, cap: float, include: tuple[str, ...], wait_hours: float) -> dict:
+    """The joint analysis, once this study and every study it includes have finished."""
+    from lenrank.remote_wait import wait_for_studies
+
+    volume.reload()
+    wait_for_studies(ROOT / "arm_studies", [_name(s) for s in (study, *include)], wait_hours, volume.reload, WAIT_POLL_S)
+    return analyze_remote.remote(study, cap, tuple(include))
+
+
 @app.function(image=image, cpu=2, memory=8192, timeout=30 * 60, volumes={"/data": volume})
 def diagnose_remote(study: str, cap: float = 2048, include: tuple[str, ...] = (), arms_name: str = "qwen_arms_v1") -> dict:
     from lenrank.arms_study import diagnostics
@@ -310,7 +320,10 @@ def launch(argv: list[str] | None = None) -> None:
     request = load_request(args.request)
     specs = build_specs(request)
     with app.run(detach=True):
-        if request["action"] == "analyze":
+        if request["action"] == "analyze" and request["wait_hours"]:
+            call = analyze_later_remote.spawn(request["study"], TRAINING["cap"], tuple(request["include"]),
+                                              float(request["wait_hours"]))
+        elif request["action"] == "analyze":
             call = analyze_remote.spawn(request["study"], TRAINING["cap"], tuple(request["include"]))
         elif request["action"] == "diagnose":
             call = diagnose_remote.spawn(request["study"], TRAINING["cap"], tuple(request["include"]), request["arms_name"])

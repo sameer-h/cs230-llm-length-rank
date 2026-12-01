@@ -39,6 +39,7 @@ image = (modal.Image.debian_slim(python_version="3.11")
                       "scikit-learn>=1.3", "matplotlib>=3.7", "tqdm>=4.65")
          .add_local_python_source("lenrank"))
 ROOT = Path("/data")
+WAIT_POLL_S = 60.0
 _PREDICTORS: dict = {}  # per container: training seed -> loaded predictions
 
 
@@ -61,7 +62,19 @@ def load_request(path: str | Path) -> dict:
     """Read the request; the grid itself is validated on Modal, where lenrank is installed."""
     request = json.loads(Path(path).read_text())
     _name(request["study"])
+    for other in (request.get("wait_for") or {}).get("studies", []):
+        _name(other)
     return request
+
+
+def split_wait(request: dict) -> tuple[dict, dict | None]:
+    """The grid request and, apart from it, what to wait for before starting.
+
+    "wait_for": {"studies": [arm studies], "hours": h} holds the study back until those arm
+    studies are completed (their predictors are its inputs). It is not part of the grid.
+    """
+    request = dict(request)
+    return request, request.pop("wait_for", None)
 
 
 def cell_name(cell: dict) -> str:
@@ -112,11 +125,12 @@ def cell_remote(cell: dict, request: dict) -> dict:
     return {"cell": cell_name(cell), "rows": len(rows)}
 
 
-@app.function(image=image, cpu=2, memory=8192, timeout=12 * 60 * 60, volumes={"/data": volume})
-def study_remote(request: dict, source: dict) -> dict:
+@app.function(image=image, cpu=2, memory=8192, timeout=24 * 60 * 60, volumes={"/data": volume})
+def study_remote(request: dict, source: dict, wait: dict | None = None) -> dict:
     import pandas as pd
 
     from lenrank import sched_study
+    from lenrank.remote_wait import wait_for_studies
 
     study_dir = ROOT / "sched_studies" / _name(request["study"])
     volume.reload()
@@ -137,6 +151,10 @@ def study_remote(request: dict, source: dict) -> dict:
         return sum((study_dir / "cells" / f"{cell_name(c)}.json").is_file() for c in cells)
 
     try:
+        if wait:
+            save(state="waiting for predictors")
+            wait_for_studies(ROOT / "arm_studies", wait["studies"], float(wait["hours"]), volume.reload, WAIT_POLL_S)
+            save(state="running")
         todo = [c for c in cells if not (study_dir / "cells" / f"{cell_name(c)}.json").is_file()]
         save(done=len(cells) - len(todo))
         for seed in request["seeds"][:1]:
@@ -177,9 +195,9 @@ def launch(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--request", default="experiments/sched_launch.json")
     args = parser.parse_args(argv)
-    request = load_request(args.request)
+    request, wait = split_wait(load_request(args.request))
     with app.run(detach=True):
-        call = study_remote.spawn(request, source_info())
+        call = study_remote.spawn(request, source_info(), wait)
         print(f"Study: {request['study']}\nApp: {app.get_dashboard_url()}\n"
               f"Function call: {call.object_id}\nLogs: modal app logs {app.app_id} -f", flush=True)
 
