@@ -271,6 +271,37 @@ a batch was interrupted, compare its completed runs with `modal_gaussian_compare
 all finish; the interrupted batch coordinator does not restart automatically. A forced app
 stop may discard work since the last committed epoch.
 
+## Visualizing training response lengths
+
+With the prepared arms available locally, plot the same nine randomly sampled 20x training
+prompts in all three arms:
+
+```bash
+python -m lenrank.gen.plot_lengths --arms_dir data/qwen --out_dir results/response_lengths --seed 0 --bin_width 64
+```
+
+Add `--resample_panel 5` to replace only the fifth prompt from that seed's original selection,
+leaving the other eight unchanged. The replacement excludes all nine original prompts and is
+reproducible with the same seed and panel number.
+
+For Modal-prepared data, first download each training split, for example
+`modal volume get lenrank-qwen-data qwen_arms_v1/arm_20x/train.parquet data/qwen/arm_20x/train.parquet`
+(repeat for `arm_1x` and `arm_4x`, creating their local directories first).
+The command verifies that all 20x prompts exist in the smaller arms and that sampled
+responses are nested. It writes one 3x3 histogram grid and one 3x3 horizontal box-plot grid
+per arm, in PNG/PDF, plus `response_lengths.pdf` containing all six grids and full prompt
+text. `sampled_prompts.json` records the seed, ordered prompt hashes, full text and bin edges;
+`sampled_responses.csv` contains the plotted observations. Each panel is labeled by prompt
+number; full prompt text appears only on the combined PDF's prompt-reference pages.
+
+Histograms show response **counts**, not density or cumulative counts. The default buckets
+are 64 tokens wide; set `--bin_width 1` for individual-token counts. All prompts and arms use
+identical bucket edges and a shared token axis starting at zero, including the box plots.
+Box plots include individual observations and mark
+capped responses with red crosses. The 1x panels have just one response, so their collapsed
+boxes do not imply low uncertainty. Arms reuse responses and are not independent samples;
+cap-hit lengths are lower bounds, not uncensored response lengths.
+
 ## Data schema
 
 - `data/processed/{train,val,test}.parquet`: `conversation_id`, `model`, `prompt`, `prompt_hash`,
