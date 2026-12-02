@@ -19,6 +19,8 @@ class LengthRanker(nn.Module):
         pooling: "mean" (attention-masked mean of the last hidden states) or "cls"
             (first token, the BERT [CLS] position).
         dropout: dropout applied to the pooled vector before the head.
+        encoder_dropout: if given, the rate of every dropout inside the encoder (hidden states and
+            attention weights); None keeps the pretrained configuration (0.1 for DistilBERT).
 
     forward() returns shape (B,) when n_outputs == 1, else (B, n_outputs). Higher scalar
     score = longer predicted response.
@@ -30,6 +32,7 @@ class LengthRanker(nn.Module):
         n_outputs: int = 1,
         pooling: str = "mean",
         dropout: float = 0.1,
+        encoder_dropout: float | None = None,
         **from_pretrained_kwargs,
     ) -> None:
         super().__init__()
@@ -37,7 +40,17 @@ class LengthRanker(nn.Module):
 
         if pooling not in ("mean", "cls"):
             raise ValueError(f"pooling must be 'mean' or 'cls', got {pooling!r}")
+        if encoder_dropout is not None and not 0.0 <= encoder_dropout < 1.0:
+            raise ValueError(f"encoder_dropout must be in [0, 1), got {encoder_dropout!r}")
         self.encoder = AutoModel.from_pretrained(encoder_name_or_path, **from_pretrained_kwargs)
+        if encoder_dropout is not None:
+            # The config names differ by architecture; the modules are what training actually uses.
+            for name in ("dropout", "attention_dropout", "hidden_dropout_prob", "attention_probs_dropout_prob"):
+                if hasattr(self.encoder.config, name):
+                    setattr(self.encoder.config, name, float(encoder_dropout))
+            for module in self.encoder.modules():
+                if isinstance(module, nn.Dropout):
+                    module.p = float(encoder_dropout)
         hidden = int(self.encoder.config.hidden_size)
         self.pooling = pooling
         self.n_outputs = int(n_outputs)
