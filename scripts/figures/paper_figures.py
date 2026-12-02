@@ -41,6 +41,23 @@ def _style(ax, xlabel: str, ylabel: str) -> None:
     ax.tick_params(colors=MUTED, labelsize=8)
 
 
+def _legend_above(fig, ax, top: float = 0.93, lead: str | None = None, anchor_y: float = 1.0, **layout) -> None:
+    """The colour key as one row above the panels, so it never covers a curve. Call it last, instead of ax.legend.
+
+    The key lists the labelled artists of `ax`; `lead` is a short caption written before the first entry. `top` is
+    the share of the figure height left to the panels and `anchor_y` the top edge of the key.
+    """
+    handles, labels = ax.get_legend_handles_labels()
+    if lead:
+        handles, labels = [plt.Line2D([], [], linestyle="none"), *handles], [lead, *labels]
+    fig.tight_layout(rect=(0, 0, 1, top), **layout)
+    legend = fig.legend(handles, labels, loc="upper center", bbox_to_anchor=(0.5, anchor_y), ncol=len(labels),
+                        frameon=False, fontsize=8, labelcolor=INK, handlelength=2.6, columnspacing=1.4)
+    if lead:  # the caption has no key in front of it
+        legend.legend_handles[0].set_visible(False)
+        legend.get_texts()[0].set_position((-18, 0))
+
+
 def _save(fig, out: Path, name: str) -> None:
     out.mkdir(parents=True, exist_ok=True)
     fig.savefig(out / f"{name}.pdf", bbox_inches="tight")
@@ -52,7 +69,7 @@ def budget_figure(per_run: pd.DataFrame, out: Path) -> None:
     """Test CRPS and 90% interval coverage against responses per training prompt, one line per head."""
     heads = [("dist", "64-bin"), ("gaussian", "Gaussian"), ("l1", "L1"), ("tie", "TIE")]
     arms = ["1x", "4x", "20x"]
-    fig, axes = plt.subplots(1, 2, figsize=(7.0, 2.7))
+    fig, axes = plt.subplots(1, 2, figsize=(7.0, 3.0))
     for k, (head, label) in enumerate(heads):
         sub = per_run[per_run["head"] == head]
         for ax, column in zip(axes, ("crps", "coverage_90")):
@@ -71,8 +88,7 @@ def budget_figure(per_run: pd.DataFrame, out: Path) -> None:
         ax.set_xticks(range(3), ["40,000 x 1", "10,000 x 4", "2,000 x 20"])
         ax.set_xlim(-0.25, 2.25)
         _style(ax, "training prompts x responses each", ylabel)
-    axes[0].legend(frameon=False, fontsize=8, labelcolor=INK, loc="lower right")
-    fig.tight_layout()
+    _legend_above(fig, axes[0])
     _save(fig, out, "budget")
 
 
@@ -82,7 +98,7 @@ def _cell(summary: pd.DataFrame, n_slots: int, cost: float) -> pd.DataFrame:
 
 def latency_figure(summary: pd.DataFrame, out: Path, cost: float, policies: list[tuple[str, str]]) -> None:
     """Mean latency relative to L1 ordering against load, for one and eight slots."""
-    fig, axes = plt.subplots(1, 2, figsize=(7.0, 2.7), sharey=False)
+    fig, axes = plt.subplots(1, 2, figsize=(7.0, 3.0), sharey=False)
     for ax, slots in zip(axes, (1, 8)):
         cell = _cell(summary, slots, cost)
         base = cell[cell["policy"] == "l1"].set_index("rho")["mean_latency"]
@@ -94,15 +110,14 @@ def latency_figure(summary: pd.DataFrame, out: Path, cost: float, policies: list
         ax.axhline(0, color=MUTED, linewidth=1)
         ax.set_title(f"{slots} decode slot{'s' if slots > 1 else ''}", fontsize=9, color=INK)
         _style(ax, "load (%)", "mean latency vs L1 ordering (%)")
-    axes[1].legend(frameon=False, fontsize=8, labelcolor=INK)
-    fig.tight_layout()
+    _legend_above(fig, axes[0])
     _save(fig, out, "latency")
 
 
 def fairness_figure(summary: pd.DataFrame, out: Path, cost: float, rho: float, policies: list[tuple[str, str]]) -> None:
     """Left: slowdown by length decile at one load. Right: the worst decile against load, with the line."""
     cell = _cell(summary, 1, cost)
-    fig, axes = plt.subplots(1, 2, figsize=(7.0, 2.7))
+    fig, axes = plt.subplots(1, 2, figsize=(7.0, 3.0))
     for policy, label in policies:
         k = SLOT[policy]
         row = cell[(cell["policy"] == policy) & np.isclose(cell["rho"], rho)]
@@ -110,14 +125,11 @@ def fairness_figure(summary: pd.DataFrame, out: Path, cost: float, rho: float, p
                      marker=MARKERS[k], linestyle=STYLES[k], linewidth=2, markersize=5, label=label)
         worst = cell[cell["policy"] == policy].sort_values("rho")
         axes[1].plot(100 * worst["rho"], worst["worst_decile_slowdown"], color=COLORS[k], marker=MARKERS[k],
-                     linestyle=STYLES[k], linewidth=2, markersize=5, label=label)
-    axes[0].axhline(1 / (1 - rho), color=INK, linewidth=1, linestyle=(0, (2, 2)))
-    axes[0].annotate("fairness line", (10, 1 / (1 - rho)), xytext=(0, 3), textcoords="offset points", ha="right",
-                     fontsize=7, color=INK)
+                     linestyle=STYLES[k], linewidth=2, markersize=5)
+    line = dict(color=INK, linewidth=1, linestyle=(0, (2, 2)))
+    axes[0].axhline(1 / (1 - rho), label="fairness line", **line)
     loads = np.sort(cell["rho"].unique())
-    axes[1].plot(100 * loads, 1 / (1 - loads), color=INK, linewidth=1, linestyle=(0, (2, 2)))
-    axes[1].annotate("fairness line", (100 * loads[-1], 1 / (1 - loads[-1])), xytext=(-4, 4), textcoords="offset points",
-                     ha="right", fontsize=7, color=INK)
+    axes[1].plot(100 * loads, 1 / (1 - loads), **line)
     for ax in axes:
         ax.set_yscale("log")
         ax.set_yticks([2, 5, 10, 20, 40], ["2", "5", "10", "20", "40"])
@@ -125,8 +137,7 @@ def fairness_figure(summary: pd.DataFrame, out: Path, cost: float, rho: float, p
     axes[0].set_xticks(range(1, 11))
     _style(axes[0], f"length decile (1 = shortest), load {100 * rho:.0f}%", "mean slowdown")
     _style(axes[1], "load (%)", "slowdown of the worst decile")
-    axes[0].legend(frameon=False, fontsize=8, labelcolor=INK)
-    fig.tight_layout()
+    _legend_above(fig, axes[0])
     _save(fig, out, "fairness")
 
 

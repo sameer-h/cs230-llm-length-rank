@@ -19,7 +19,11 @@ import matplotlib.pyplot as plt  # noqa: E402
 import pandas as pd  # noqa: E402
 from matplotlib.backends.backend_pdf import PdfPages  # noqa: E402
 
-from scripts.figures.paper_figures import COLORS, INK, MARKERS, MUTED, STYLES, _style  # noqa: E402
+from scripts.figures.paper_figures import COLORS, INK, MARKERS, MUTED, STYLES, _legend_above, _style  # noqa: E402
+
+# Pages carry a title line; the colour key sits under it and above the panels.
+KEY = {"top": 0.87, "anchor_y": 0.94}
+ARMS_LEAD = "training prompts x responses:"
 
 HEADS = [("dist", "64-bin"), ("gaussian", "Gaussian"), ("l1", "L1"), ("tie", "TIE")]
 ARMS = [("1x", "40,000 x 1"), ("4x", "10,000 x 4"), ("20x", "2,000 x 20")]
@@ -38,7 +42,7 @@ def _curve(ax, sub: pd.DataFrame, column: str, color, marker, style, label: str)
 
 def validation_page(history: pd.DataFrame):
     """Validation CRPS after every epoch. A curve that turns up is overfitting; one still falling is not done."""
-    fig, axes = plt.subplots(1, 3, figsize=(10.5, 3.4))
+    fig, axes = plt.subplots(1, 3, figsize=(10.5, 3.9))
     for ax, (arm, title) in zip(axes, ARMS):
         for k, (head, label) in enumerate(HEADS):
             sub = history[(history["head"] == head) & (history["arm"] == arm)]
@@ -47,26 +51,24 @@ def validation_page(history: pd.DataFrame):
         ax.set_title(f"trained on {title}", fontsize=9, color=INK)
         ax.set_ylim(88, 152)
         _style(ax, "epoch", "validation CRPS (tokens, lower is better)")
-    axes[2].legend(frameon=False, fontsize=8, labelcolor=INK, loc="center right")
     fig.suptitle("Is it overfitting? Validation error after each epoch (thin lines: seeds; circle: best epoch)",
                  fontsize=10, color=INK, x=0.01, ha="left")
-    fig.tight_layout()
+    _legend_above(fig, axes[2], **KEY)
     return fig
 
 
 def likelihood_page(history: pd.DataFrame):
     """Validation negative log-likelihood, the loss the two distribution heads are trained on."""
-    fig, axes = plt.subplots(1, 2, figsize=(10.5, 3.4))
+    fig, axes = plt.subplots(1, 2, figsize=(10.5, 3.9))
     for ax, (head, label) in zip(axes, HEADS[:2]):
         for k, (arm, name) in enumerate(ARMS):
             sub = history[(history["head"] == head) & (history["arm"] == arm)]
             _curve(ax, sub, "val_nll", ARM_COLORS[k], MARKERS[k], STYLES[k], name)
         ax.set_title(f"{label} head", fontsize=9, color=INK)
         _style(ax, "epoch", "validation loss (negative log-likelihood)")
-    axes[0].legend(frameon=False, fontsize=8, labelcolor=INK, title="training prompts x responses", title_fontsize=8)
     fig.suptitle("The training loss on held-out data: it rises after 1 to 2 epochs, and fast for the Gaussian head",
                  fontsize=10, color=INK, x=0.01, ha="left")
-    fig.tight_layout()
+    _legend_above(fig, axes[0], lead=ARMS_LEAD, **KEY)
     return fig
 
 
@@ -75,7 +77,7 @@ def calibration_page(per_run: pd.DataFrame):
     checks = [("coverage_50", 50, "inside the 50% interval"), ("coverage_90", 90, "inside the 90% interval"),
               ("below_q90", 90, "at or below the predicted p90"), ("below_q95", 95, "at or below the predicted p95")]
     order = [a for a, _ in ARMS]
-    fig, axes = plt.subplots(1, 4, figsize=(10.5, 3.2))
+    fig, axes = plt.subplots(1, 4, figsize=(10.5, 3.7))
     for ax, (column, nominal, title) in zip(axes, checks):
         for k, (head, label) in enumerate(HEADS):
             sub = per_run[(per_run["head"] == head) & per_run[column].notna()]
@@ -92,10 +94,9 @@ def calibration_page(per_run: pd.DataFrame):
         ax.set_xlim(-0.3, 2.3)
         ax.set_title(title, fontsize=9, color=INK)
         _style(ax, "responses per training prompt", "share of test responses (%)")
-    axes[0].legend(frameon=False, fontsize=8, labelcolor=INK)
     fig.suptitle("Is it calibrated? Predicted intervals against what happened on the test set (dots: seeds)",
                  fontsize=10, color=INK, x=0.01, ha="left")
-    fig.tight_layout()
+    _legend_above(fig, axes[0], **KEY)
     return fig
 
 
@@ -106,7 +107,7 @@ def test_page(per_run: pd.DataFrame):
               ("kendall_tau_b", "ranking: Kendall tau (higher is better)", 1.0),
               ("bias", "predicted mean minus observed mean (tokens)", 1.0)]
     per_run = per_run.assign(bias=per_run["mean_pred"] - per_run["mean_obs_capped"])
-    fig, axes = plt.subplots(1, 3, figsize=(10.5, 3.2))
+    fig, axes = plt.subplots(1, 3, figsize=(10.5, 3.7))
     for ax, (column, ylabel, _) in zip(axes, panels):
         for k, (head, label) in enumerate(HEADS):
             sub = per_run[per_run["head"] == head]
@@ -119,16 +120,15 @@ def test_page(per_run: pd.DataFrame):
         ax.set_xticks(range(3), ["40,000 x 1", "10,000 x 4", "2,000 x 20"])
         ax.set_xlim(-0.3, 2.3)
         _style(ax, "training prompts x responses each", ylabel)
-    axes[1].legend(frameon=False, fontsize=8, labelcolor=INK)
     fig.suptitle("Test results of all 30 runs: more prompts beat more responses per prompt (dots: seeds)",
                  fontsize=10, color=INK, x=0.01, ha="left")
-    fig.tight_layout()
+    _legend_above(fig, axes[1], **KEY)
     return fig
 
 
 def loss_page(train_loss: pd.DataFrame, history: pd.DataFrame):
     """Top: training and validation loss of the 64-bin head on one axis. Bottom: training loss of the others."""
-    fig, axes = plt.subplots(2, 3, figsize=(10.5, 6.4))
+    fig, axes = plt.subplots(2, 3, figsize=(10.5, 6.9))
     for ax, (arm, title) in zip(axes[0], ARMS):
         train = train_loss[(train_loss["head"] == "dist") & (train_loss["arm"] == arm)]
         val = history[(history["head"] == "dist") & (history["arm"] == arm)]
@@ -140,7 +140,6 @@ def loss_page(train_loss: pd.DataFrame, history: pd.DataFrame):
         _curve(ax, val, "val_nll", COLORS[0], "o", "-", "validation")
         ax.set_title(f"64-bin head, {title}", fontsize=9, color=INK)
         _style(ax, "epoch", "loss (negative log-likelihood)")
-    axes[0][0].legend(frameon=False, fontsize=8, labelcolor=INK)
     for ax, (head, label) in zip(axes[1], HEADS[1:]):
         for k, (arm, name) in enumerate(ARMS):
             sub = train_loss[(train_loss["head"] == head) & (train_loss["arm"] == arm)]
@@ -153,10 +152,15 @@ def loss_page(train_loss: pd.DataFrame, history: pd.DataFrame):
                     linewidth=2, markersize=5, label=name)
         ax.set_title(f"{label} head, training loss", fontsize=9, color=INK)
         _style(ax, "epoch", "training loss (own units)")
-    axes[1][0].legend(frameon=False, fontsize=8, labelcolor=INK, title="training prompts x responses", title_fontsize=8)
     fig.suptitle("Training loss keeps falling while validation loss turns up: the gap is the overfitting",
                  fontsize=10, color=INK, x=0.01, ha="left")
-    fig.tight_layout()
+    # Two keys, one per row: the top row's above the page, the bottom row's in the gap between the rows.
+    _legend_above(fig, axes[0][0], top=0.975, anchor_y=0.965, lead="top row:", h_pad=4.0)
+    handles, labels = axes[1][0].get_legend_handles_labels()
+    gap = (axes[0][0].get_position().y0 + axes[1][0].get_position().y1) / 2
+    fig.legend([plt.Line2D([], [], linestyle="none"), *handles], [f"bottom row, {ARMS_LEAD}", *labels], loc="center",
+               bbox_to_anchor=(0.5, gap - 0.012), ncol=len(labels) + 1, frameon=False, fontsize=8, labelcolor=INK,
+               handlelength=2.6, columnspacing=1.4)
     return fig
 
 
@@ -164,7 +168,7 @@ def lengths_page(lengths: pd.DataFrame):
     """Response-length distribution of each training arm against the test set."""
     series = [("train_1x", "train, 40,000 x 1", ARM_COLORS[0], "-"), ("train_4x", "train, 10,000 x 4", ARM_COLORS[1], "--"),
               ("train_20x", "train, 2,000 x 20", ARM_COLORS[2], "-."), ("test", "test, 1,000 x 20", INK, ":")]
-    fig, axes = plt.subplots(1, 2, figsize=(10.5, 3.4))
+    fig, axes = plt.subplots(1, 2, figsize=(10.5, 3.9))
     for split, label, color, style in series:
         sub = lengths[lengths["split"] == split].sort_values("bin")
         if sub.empty:
@@ -178,10 +182,9 @@ def lengths_page(lengths: pd.DataFrame):
         ax.set_xticks([1, 10, 100, 1000, 2048], ["1", "10", "100", "1,000", "2,048"])
         ax.minorticks_off()
         _style(ax, "response length (tokens, log scale; last bin = hit the 2,048 cap)", ylabel)
-    axes[1].legend(frameon=False, fontsize=8, labelcolor=INK, loc="upper left")
     fig.suptitle("Is the training data like the test data? Response lengths of every training arm against the test set",
                  fontsize=10, color=INK, x=0.01, ha="left")
-    fig.tight_layout()
+    _legend_above(fig, axes[1], **KEY)
     return fig
 
 
