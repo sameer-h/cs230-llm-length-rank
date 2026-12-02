@@ -63,6 +63,14 @@ def logt_bin_probs(mu, sigma, edges) -> np.ndarray:
     return _bins_from_cdf(logt.cdf(mu, sigma, e[:, 1:]))
 
 
+def lognormal_bin_probs(mu, sigma, edges) -> np.ndarray:
+    """Bin probabilities [N, n_bins] of a log-normal: log length is Gaussian with mean mu and deviation sigma."""
+    mu = np.asarray(mu, dtype=np.float64).reshape(-1, 1)
+    sigma = np.asarray(sigma, dtype=np.float64).reshape(-1, 1)
+    e = np.asarray(edges, dtype=np.float64).reshape(1, -1)
+    return _bins_from_cdf(ndtr((np.log(e[:, 1:]) - mu) / sigma))
+
+
 def logt_mean_cvar(mu, sigma, cap: float, level: float = 0.9, grid_size: int = 400):
     """E[min(X, cap)] and the mean of min(X, cap) over its worst (1 - level) share.
 
