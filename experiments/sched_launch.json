@@ -1,5 +1,5 @@
 {
-  "study": "sched-v2",
+  "study": "sched-v2-lognormal",
   "runs": {
     "dist_1x": "arms-v2/dist-1x",
     "l1_1x": "arms-v2/l1-1x",
@@ -7,7 +7,8 @@
     "dist_4x": "arms-v2/dist-4x",
     "dist_20x": "arms-v2/dist-20x",
     "tie_20x": "arms-v2-tie/tie-20x",
-    "listmle_1x": "ltr-v2/listmle-1x"
+    "listmle_1x": "ltr-v2/listmle-1x",
+    "lognormal_1x": "lognormal-arms-v2-10ep-capcrps/lognormal-1x"
   },
   "ours": "dist_1x",
   "charge": "queue",
@@ -30,11 +31,7 @@
     8
   ],
   "prefill_cost": [
-    0,
-    0.01,
-    0.015,
-    0.025,
-    0.05
+    0.015
   ],
   "slack": [
     1,
@@ -65,13 +62,5 @@
       64000,
       2000
     ]
-  ],
-  "wait_for": {
-    "studies": [
-      "arms-v2",
-      "arms-v2-tie",
-      "ltr-v2"
-    ],
-    "hours": 16
-  }
+  ]
 }
