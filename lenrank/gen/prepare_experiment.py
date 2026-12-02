@@ -1,4 +1,4 @@
-"""Strict preparation and cap-hit reporting for generated Qwen experiment arms."""
+"""Build the training arms from the generated responses."""
 from __future__ import annotations
 
 import hashlib
@@ -35,12 +35,7 @@ def cap_counts(rows: pd.DataFrame, cap: int) -> dict:
 
 def prepare(gen_dir: str | Path, data_dir: str | Path, out_dir: str | Path, cap: int = 2048,
             train_scale: float = 1.0, eval_scale: float = 1.0) -> dict:
-    """Build complete arms; fail before publishing incomplete data.
-
-    train_scale and eval_scale are the --size_scale the training stages and the validation and
-    test stages were generated with (1.0 is the proposal's design; 4.0 for training gives the
-    160,000-generation arms).
-    """
+    """Build the arms and stop if any stage is incomplete."""
     gen_dir, data_dir, out = Path(gen_dir), Path(data_dir), Path(out_dir)
     if out.exists():
         raise FileExistsError(f"refusing to overwrite {out}")

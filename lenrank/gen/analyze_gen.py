@@ -1,26 +1,5 @@
 """Length statistics of the Qwen generations and the measured cost of the generation budget.
 
-Test stage (1,000 prompts x 20 responses):
-* length mean / median / p90 / p99 / max and the censored share (responses at the cap);
-* variance of y = log(1 + L) split into between-prompt and within-prompt parts with a one-way
-  random-effects ANOVA; ICC(1) = var_between / (var_between + var_within) (Shrout and Fleiss,
-  1979), using the unbalanced-design group size n0 when prompts have different counts;
-* resampling ceiling: Kendall tau-b across prompts between response 0 and response 1 (how
-  well one draw ranks another), and between the per-prompt mean of responses 1..19 and
-  response 0 (close to the best any prompt-only point predictor can do against single
-  draws; slightly below it because 19 draws only estimate the mean). Percentile bootstrap
-  intervals resample prompts. For comparison, the values a Gaussian random-effects model
-  with the estimated ICC implies (Greiner's relation tau = (2 / pi) arcsin(rho); Kendall, 1948).
-  Censored lengths enter at the cap, so all of these are computed on the observed lengths.
-
-Throughput (throughput.csv written by lenrank.gen.generate): tokens/s and generations/s per
-stage and backend, and the projected GPU-hours for the full design (122,000 generations,
-plus 4,000 for val), from the test-stage rate and, where measured, the per-stage rates.
-
-Outputs in --out_dir: gen_summary.json, per_prompt_test.csv, stage_summary.csv,
-throughput_summary.csv, length_hist_test.{pdf,png}.
-
-CLI:
     python -m lenrank.gen.analyze_gen --gen_dir data/qwen_gen --out_dir results/analysis_qwen
 """
 from __future__ import annotations
@@ -37,7 +16,6 @@ from lenrank.gen import BUDGET_MAIN, BUDGET_VAL, STAGE_ORDER, STAGES, read_stage
 
 COLUMNS = ["prompt_hash", "rank", "sample_idx", "prompt_len_qwen", "input_len", "resp_len", "finish_reason", "censored"]
 
-# Figure style, matching lenrank.data.analyze: sized for ~0.45 of a LaTeX text width.
 INK = "#0b0b0b"
 INK_MUTED = "#52514e"
 SERIES = "#2a78d6"
@@ -76,12 +54,7 @@ def length_stats(lengths: np.ndarray, censored: np.ndarray) -> dict:
 
 
 def variance_decomposition(y: np.ndarray, groups: np.ndarray) -> dict:
-    """One-way random-effects ANOVA of y by group; works for unequal group sizes.
-
-    MSB = SSB / (G - 1), MSW = SSW / (N - G), n0 = (N - sum n_g^2 / N) / (G - 1),
-    var_between = max((MSB - MSW) / n0, 0), var_within = MSW, ICC(1) = var_between / (sum).
-    The SS shares are the plain descriptive split of the total sum of squares.
-    """
+    """One-way random-effects ANOVA of y by group; works for unequal group sizes."""
     y = np.asarray(y, dtype=np.float64)
     codes, g = np.unique(np.asarray(groups), return_inverse=True)
     G, N = codes.size, y.size
@@ -157,7 +130,6 @@ def throughput_summary(tp: pd.DataFrame, sessions: list[dict]) -> tuple[pd.DataF
     order = {s: i for i, s in enumerate(STAGE_ORDER)}
     agg = agg.sort_values("stage", key=lambda s: s.map(order).fillna(99)).reset_index(drop=True)
 
-    # Reference rate: the test stage (all stages if it has no rows yet), backend with most generations.
     test = agg[agg["stage"] == "test"]
     pool = test if len(test) else agg
     ref_stage = "test" if len(test) else "all stages"
@@ -166,7 +138,6 @@ def throughput_summary(tp: pd.DataFrame, sessions: list[dict]) -> tuple[pd.DataF
     rate = float(ref_rows["n_gen"].sum() / ref_rows["seconds"].sum())
     rate_wall = float(ref_rows["n_gen"].sum() / ref_rows["chunk_seconds"].sum())
     tok_rate = float(ref_rows["output_tokens"].sum() / ref_rows["seconds"].sum())
-    # Steady state: drop each session's first chunk (one-time kernel compilation and warm-up).
     first = tp.groupby("session", sort=False).cumcount().to_numpy() == 0 if "session" in tp else np.zeros(len(tp), bool)
     steady = tp[~first & (tp["backend"] == ref_backend) & ((tp["stage"] == "test") if len(test) else True)]
     rate_steady = float(steady["n_gen"].sum() / steady["seconds"].sum()) if len(steady) else float("nan")
