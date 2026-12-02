@@ -1,9 +1,7 @@
-"""Figures for the final report, drawn from the analysis tables.
+"""Figures for the final report.
 
-    python -m scripts.figures.paper_figures --arms <arm study analysis dir> --sched <sched summary.csv> --out figures
-
---arms needs per_run.csv from lenrank.arms_study; --sched needs summary.csv from
-lenrank.sched_study (the columns used are listed in SCHED_COLUMNS). Either may be omitted.
+    python -m scripts.figures.paper_figures --arms <arm study analysis dir> --sched <sched summary.csv> \
+        --out figures
 """
 from __future__ import annotations
 
@@ -17,13 +15,10 @@ import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 
-# Colour-blind-safe series colours, always assigned in this order; markers and line styles repeat the
-# identity so that nothing depends on colour alone.
 COLORS = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac"]
 MARKERS = ["o", "s", "^", "D", "v"]
 STYLES = ["-", "--", "-.", ":", (0, (5, 1))]
 INK, MUTED, GRID = "#1f1f1f", "#6b6b6b", "#e4e4e4"
-# A scheduler keeps its colour and marker in every figure.
 SLOT = {"gittins": 0, "l1_preempt": 1, "tie": 2, "ltr": 3, "l1": 4}
 SCHED_COLUMNS = ["rho", "n_slots", "prefill_cost", "policy", "mean_latency", "worst_decile_slowdown"] + [
     f"slow_d{d}" for d in range(10)]
@@ -42,18 +37,14 @@ def _style(ax, xlabel: str, ylabel: str) -> None:
 
 
 def _legend_above(fig, ax, top: float = 0.93, lead: str | None = None, anchor_y: float = 1.0, **layout) -> None:
-    """The colour key as one row above the panels, so it never covers a curve. Call it last, instead of ax.legend.
-
-    The key lists the labelled artists of `ax`; `lead` is a short caption written before the first entry. `top` is
-    the share of the figure height left to the panels and `anchor_y` the top edge of the key.
-    """
+    """Put the legend in one row above the panels."""
     handles, labels = ax.get_legend_handles_labels()
     if lead:
         handles, labels = [plt.Line2D([], [], linestyle="none"), *handles], [lead, *labels]
     fig.tight_layout(rect=(0, 0, 1, top), **layout)
     legend = fig.legend(handles, labels, loc="upper center", bbox_to_anchor=(0.5, anchor_y), ncol=len(labels),
                         frameon=False, fontsize=8, labelcolor=INK, handlelength=2.6, columnspacing=1.4)
-    if lead:  # the caption has no key in front of it
+    if lead:
         legend.legend_handles[0].set_visible(False)
         legend.get_texts()[0].set_position((-18, 0))
 
@@ -66,7 +57,7 @@ def _save(fig, out: Path, name: str) -> None:
 
 
 def budget_figure(per_run: pd.DataFrame, out: Path) -> None:
-    """Test CRPS and 90% interval coverage against responses per training prompt, one line per head."""
+    """Test CRPS and coverage for each way of spending the budget."""
     heads = [("dist", "64-bin"), ("gaussian", "Gaussian"), ("l1", "L1"), ("tie", "TIE")]
     arms = ["1x", "4x", "20x"]
     fig, axes = plt.subplots(1, 2, figsize=(7.0, 3.0))
@@ -97,7 +88,7 @@ def _cell(summary: pd.DataFrame, n_slots: int, cost: float) -> pd.DataFrame:
 
 
 def latency_figure(summary: pd.DataFrame, out: Path, cost: float, policies: list[tuple[str, str]]) -> None:
-    """Mean latency relative to L1 ordering against load, for one and eight slots."""
+    """Mean latency against load, relative to L1 ordering."""
     fig, axes = plt.subplots(1, 2, figsize=(7.0, 3.0), sharey=False)
     for ax, slots in zip(axes, (1, 8)):
         cell = _cell(summary, slots, cost)
@@ -115,7 +106,7 @@ def latency_figure(summary: pd.DataFrame, out: Path, cost: float, policies: list
 
 
 def fairness_figure(summary: pd.DataFrame, out: Path, cost: float, rho: float, policies: list[tuple[str, str]]) -> None:
-    """Left: slowdown by length decile at one load. Right: the worst decile against load, with the line."""
+    """Slowdown by length decile, and the worst decile against load."""
     cell = _cell(summary, 1, cost)
     fig, axes = plt.subplots(1, 2, figsize=(7.0, 3.0))
     for policy, label in policies:

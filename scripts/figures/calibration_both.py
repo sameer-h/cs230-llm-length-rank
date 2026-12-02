@@ -1,6 +1,4 @@
-"""Figure 1a: calibration error of the distribution head's central intervals (observed coverage
-minus nominal level, in percentage points) on logged Vicuna-13B replies and on Qwen2.5-1.5B
-generations (1x arm), from each run's coverage_curve.csv."""
+"""Calibration figure for the milestone report."""
 import sys
 import numpy as np
 import pandas as pd

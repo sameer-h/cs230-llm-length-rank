@@ -1,11 +1,6 @@
-"""Diagnostic figures for the arm study: is each run overfitting, and is it calibrated?
+"""Diagnostic figures for the arm study.
 
     python -m scripts.figures.run_diagnostics --arms <arm study analysis dir> --out figures
-
-Reads val_history.csv (validation after every epoch) and per_run.csv (test metrics of the selected
-epoch) written by lenrank.arms_study, and writes diagnostics.pdf plus one PNG per page. If the
-directory also holds train_loss.csv and lengths.csv (lenrank.arms_study.diagnostics), two more pages
-show training against validation loss and the length distribution of every split.
 """
 from __future__ import annotations
 
@@ -21,13 +16,12 @@ from matplotlib.backends.backend_pdf import PdfPages  # noqa: E402
 
 from scripts.figures.paper_figures import COLORS, INK, MARKERS, MUTED, STYLES, _legend_above, _style  # noqa: E402
 
-# Pages carry a title line; the colour key sits under it and above the panels.
 KEY = {"top": 0.87, "anchor_y": 0.94}
 ARMS_LEAD = "training prompts x responses:"
 
 HEADS = [("dist", "64-bin"), ("gaussian", "Gaussian"), ("l1", "L1"), ("tie", "TIE")]
 ARMS = [("1x", "40,000 x 1"), ("4x", "10,000 x 4"), ("20x", "2,000 x 20")]
-ARM_COLORS = ["#84b9f3", "#257de0", "#0e3d7e"]  # one hue, light to dark: more responses per prompt
+ARM_COLORS = ["#84b9f3", "#257de0", "#0e3d7e"]
 
 
 def _curve(ax, sub: pd.DataFrame, column: str, color, marker, style, label: str) -> None:
@@ -41,7 +35,7 @@ def _curve(ax, sub: pd.DataFrame, column: str, color, marker, style, label: str)
 
 
 def validation_page(history: pd.DataFrame):
-    """Validation CRPS after every epoch. A curve that turns up is overfitting; one still falling is not done."""
+    """Validation CRPS by epoch."""
     fig, axes = plt.subplots(1, 3, figsize=(10.5, 3.9))
     for ax, (arm, title) in zip(axes, ARMS):
         for k, (head, label) in enumerate(HEADS):
@@ -58,7 +52,7 @@ def validation_page(history: pd.DataFrame):
 
 
 def likelihood_page(history: pd.DataFrame):
-    """Validation negative log-likelihood, the loss the two distribution heads are trained on."""
+    """Validation negative log-likelihood by epoch."""
     fig, axes = plt.subplots(1, 2, figsize=(10.5, 3.9))
     for ax, (head, label) in zip(axes, HEADS[:2]):
         for k, (arm, name) in enumerate(ARMS):
@@ -73,7 +67,7 @@ def likelihood_page(history: pd.DataFrame):
 
 
 def calibration_page(per_run: pd.DataFrame):
-    """Observed against nominal for four checks on the test set, by training arm."""
+    """Calibration checks on the test set."""
     checks = [("coverage_50", 50, "inside the 50% interval"), ("coverage_90", 90, "inside the 90% interval"),
               ("below_q90", 90, "at or below the predicted p90"), ("below_q95", 95, "at or below the predicted p95")]
     order = [a for a, _ in ARMS]
@@ -101,7 +95,7 @@ def calibration_page(per_run: pd.DataFrame):
 
 
 def test_page(per_run: pd.DataFrame):
-    """Test CRPS, ranking and bias of the predicted mean for every run."""
+    """Test CRPS, ranking and bias for every run."""
     order = [a for a, _ in ARMS]
     panels = [("crps", "test CRPS (tokens, lower is better)", 1.0),
               ("kendall_tau_b", "ranking: Kendall tau (higher is better)", 1.0),
@@ -127,7 +121,7 @@ def test_page(per_run: pd.DataFrame):
 
 
 def loss_page(train_loss: pd.DataFrame, history: pd.DataFrame):
-    """Top: training and validation loss of the 64-bin head on one axis. Bottom: training loss of the others."""
+    """Training and validation loss by epoch."""
     fig, axes = plt.subplots(2, 3, figsize=(10.5, 6.9))
     for ax, (arm, title) in zip(axes[0], ARMS):
         train = train_loss[(train_loss["head"] == "dist") & (train_loss["arm"] == arm)]
@@ -154,7 +148,6 @@ def loss_page(train_loss: pd.DataFrame, history: pd.DataFrame):
         _style(ax, "epoch", "training loss (own units)")
     fig.suptitle("Training loss keeps falling while validation loss turns up: the gap is the overfitting",
                  fontsize=10, color=INK, x=0.01, ha="left")
-    # Two keys, one per row: the top row's above the page, the bottom row's in the gap between the rows.
     _legend_above(fig, axes[0][0], top=0.975, anchor_y=0.965, lead="top row:", h_pad=4.0)
     handles, labels = axes[1][0].get_legend_handles_labels()
     gap = (axes[0][0].get_position().y0 + axes[1][0].get_position().y1) / 2
@@ -165,7 +158,7 @@ def loss_page(train_loss: pd.DataFrame, history: pd.DataFrame):
 
 
 def lengths_page(lengths: pd.DataFrame):
-    """Response-length distribution of each training arm against the test set."""
+    """Response lengths of each training arm and the test set."""
     series = [("train_1x", "train, 40,000 x 1", ARM_COLORS[0], "-"), ("train_4x", "train, 10,000 x 4", ARM_COLORS[1], "--"),
               ("train_20x", "train, 2,000 x 20", ARM_COLORS[2], "-."), ("test", "test, 1,000 x 20", INK, ":")]
     fig, axes = plt.subplots(1, 2, figsize=(10.5, 3.9))
