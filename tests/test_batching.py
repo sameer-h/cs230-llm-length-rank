@@ -314,6 +314,22 @@ def test_bin_probabilities_from_other_heads():
     assert merged[0, -1] == pytest.approx(g[0, -1] + g[0, -2])
 
 
+def test_lognormal_bin_probabilities_follow_the_lognormal_cdf():
+    from scipy.stats import lognorm
+
+    edges = np.geomspace(1.0, 2048.0, 64)
+    mu, sigma = np.array([5.0, 2.0, 9.0]), np.array([0.6, 1.2, 0.3])
+    p = gt.lognormal_bin_probs(mu, sigma, edges)
+    assert p.shape == (3, 64) and np.all(p >= 0) and p.sum(axis=1) == pytest.approx(1.0)
+    for i in range(3):
+        cdf = lognorm.cdf(edges, s=sigma[i], scale=np.exp(mu[i]))
+        assert p[i, 5:63] == pytest.approx(np.diff(cdf)[5:], abs=1e-12)  # inner bins: the CDF between their edges
+        assert p[i, 63] == pytest.approx(1 - cdf[-1], abs=1e-12)  # the last bin holds everything past the cap
+        assert p[i, 0] == pytest.approx(cdf[1], abs=1e-12)  # and the first everything below its upper edge
+    # log-spaced bins are equally wide in log length, so the fullest one holds the median exp(mu)
+    assert p[2, 63] > 0.9 and p[0].argmax() == np.searchsorted(edges, np.exp(5.0), side="right") - 1
+
+
 # --------------------------------------------------------------------------------------
 # Fairness deadline
 # --------------------------------------------------------------------------------------

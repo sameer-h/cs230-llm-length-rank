@@ -326,3 +326,20 @@ def test_select_best_by_validation_tau_for_a_ranking_head(env):
     assert len(hist) == 4 and sel["criterion"] == "val_tau" and sel["selected_epoch"] == best + 1
     assert sel["val_tau"] == pytest.approx(hist["kendall_tau_b"].iloc[best]) and sel["val_crps"] is None
     assert res["meta"]["val_metrics"]["kendall_tau_b"] == pytest.approx(sel["val_tau"], abs=1e-9)
+
+
+def test_encoder_dropout_reaches_every_dropout_inside_the_encoder(env):
+    from lenrank.models.encoder import LengthRanker
+
+    def rates(model):
+        return {m.p for m in model.encoder.modules() if isinstance(m, torch.nn.Dropout)}
+
+    plain = LengthRanker(env["enc"], n_outputs=64, dropout=0.4)
+    assert plain.dropout.p == 0.4 and rates(plain) and 0.3 not in rates(plain)  # the head's rate leaves the encoder alone
+    model = LengthRanker(env["enc"], n_outputs=64, dropout=0.4, encoder_dropout=0.3)
+    assert rates(model) == {0.3} and model.dropout.p == 0.4
+    assert model.encoder.config.dropout == 0.3 and model.encoder.config.attention_dropout == 0.3
+    with pytest.raises(ValueError, match="encoder_dropout"):
+        LengthRanker(env["enc"], n_outputs=64, encoder_dropout=1.0)
+    args = train.parse_args(["--loss", "dist", "--encoder_dropout", "0.2"])
+    assert args.encoder_dropout == 0.2 and train.parse_args(["--loss", "dist"]).encoder_dropout is None

@@ -34,6 +34,9 @@ def write_runs(root, n_prompts=40, k=20, seed=0):
         "l1": base.assign(score=guess[pid], pred_len=np.exp(guess)[pid]),
         "gaussian": base.assign(score=mean[pid], pred_mean=mean[pid], pred_sigma=(0.5 * mean)[pid], pred_q90=(1.64 * mean)[pid]),
         "tie": base.assign(score=mean[pid], pred_logt_mu=guess[pid], pred_logt_sigma=spread[pid]),
+        "lognormal": base.assign(score=mean[pid], pred_lognormal_mu=guess[pid], pred_lognormal_sigma=spread[pid],
+                                 pred_mean=np.exp(guess + 0.5 * spread**2)[pid],
+                                 pred_q90=np.exp(guess + 1.2816 * spread)[pid]),
         "listmle": base.assign(score=guess[pid]),
     }
     for head, frame in frames.items():
@@ -47,7 +50,7 @@ def write_runs(root, n_prompts=40, k=20, seed=0):
             if head == "dist":
                 np.save(run / "test_probs.npy", probs[pid].astype(np.float32))
     return {"dist_1x": "dist-1x", "l1_1x": "l1-1x", "gaussian_1x": "gaussian-1x", "tie_20x": "tie-1x",
-            "listmle_1x": "listmle-1x"}
+            "lognormal_1x": "lognormal-1x", "listmle_1x": "listmle-1x"}
 
 
 @pytest.fixture(scope="module")
@@ -87,7 +90,7 @@ def test_request_validation(study):
 def test_every_policy_runs_in_every_cell(study):
     _, request, cells, rows = study
     want = {"fcfs", "l1", "l1_preempt", "mean64", "gittins", "gittins_nocharge", "gittins_owncharge",
-            "gittins_queuecharge", "gittins_gaussian_1x",
+            "gittins_queuecharge", "gittins_gaussian_1x", "gittins_lognormal_1x",
             "gittins_tie_20x", "fair_S1", "fair_S4", "tie_tau300", "tie_tau1200", "ltr_plain", "ltr_w4000_q500",
             "oracle_sjf", "oracle_srpt"}
     assert set(rows["policy"]) == want
@@ -168,3 +171,16 @@ def test_analyze_writes_summary_and_paired_tables(study, tmp_path):
     assert p.loc["gittins", "diff"] == pytest.approx((direct["gittins"] - direct["l1"]).mean())
     assert p.loc["gittins", "lo"] <= p.loc["gittins", "diff"] <= p.loc["gittins", "hi"]
     assert p.loc["oracle_srpt", "hi"] < 0
+
+
+def test_lognormal_predictions_become_a_gittins_table(study):
+    root, request, _, rows = study
+    pred = ss.load_predictors(root, request["runs"], 0)["pred"]["lognormal_1x"]
+    frame = pd.read_parquet(root / "lognormal-1x-s0" / "test.parquet")
+    assert pred["head"] == "lognormal" and pred["table"].tail.shape == (40, N_BINS)  # 63 support points + 1
+    assert pred["table"].tail[:, 0] == pytest.approx(1.0)
+    assert pred["mean"] == pytest.approx(np.clip(frame["pred_mean"], 1, CAP))
+    assert pred["q90"] == pytest.approx(np.clip(frame["pred_q90"], 1, CAP))
+    # an informative predictor: it beats first-come-first-served on mean latency
+    lat = rows.groupby("policy")["mean_latency"].mean()
+    assert lat["gittins_lognormal_1x"] < lat["fcfs"]

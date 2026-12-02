@@ -413,3 +413,25 @@ def test_analysis_can_wait_for_studies_that_are_still_running(tmp_path, monkeypa
     monkeypatch.setattr(launcher.analyze_remote, "remote", lambda study, cap, include: done.append((study, cap, include)) or {"runs": 30})
     assert launcher.analyze_later_remote.local("main", 2048, ("extra",), 1.0) == {"runs": 30}
     assert done == [("main", 2048, ("extra",))]
+
+
+def test_overrides_change_named_training_settings_for_one_study(tmp_path, study):
+    request = {**study["request"], "heads": ["dist"], "arms": ["1x"], "seeds": [0],
+               "overrides": {"dropout": 0.3, "encoder_dropout": 0.3}}
+    spec = launcher.build_specs(request)[0]
+    plain = launcher.build_specs({**request, "overrides": {}})[0]
+    assert spec["dropout"] == 0.3 and spec["encoder_dropout"] == 0.3 and spec["run_id"] == "dist-1x-s0"
+    assert {k for k in spec if spec[k] != plain.get(k)} == {"dropout", "encoder_dropout"} and "encoder_dropout" not in plain
+    argv = launcher.train_argv(spec, "data", "out")
+    assert argv[argv.index("--dropout") + 1] == "0.3" and argv[argv.index("--encoder_dropout") + 1] == "0.3"
+    assert "--encoder_dropout" not in launcher.train_argv(plain, "data", "out")
+    lr = launcher.build_specs({**request, "overrides": {"learning_rate": 1e-5}})[0]
+    assert launcher.train_argv(lr, "data", "out")[launcher.train_argv(lr, "data", "out").index("--lr") + 1] == "1e-05"
+    for bad in ({"encoder": "bert-base"}, {"dropout": 1.5}, {"dropout": "high"}, {"cap": 4096}):
+        with pytest.raises(ValueError, match="overrides"):
+            launcher.build_specs({**request, "overrides": bad})
+    path = tmp_path / "request.json"
+    path.write_text(json.dumps(study["request"]))
+    assert launcher.load_request(path)["overrides"] == {}
+    path.write_text(json.dumps({**study["request"], "overrides": {"dropout": 0.2}}))
+    assert launcher.load_request(path)["overrides"] == {"dropout": 0.2}
