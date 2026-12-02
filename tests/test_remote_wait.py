@@ -1,4 +1,4 @@
-"""Waiting for studies that another job is still running."""
+"""Tests for waiting on other studies."""
 import json
 
 import pytest
@@ -20,7 +20,7 @@ def test_returns_once_every_study_is_completed(tmp_path):
         if len(refreshes) == 2:
             write(tmp_path, "a", "completed_with_failures")
         if len(refreshes) == 3:
-            write(tmp_path, "b", "completed")  # b had no status file at all until now
+            write(tmp_path, "b", "completed")
 
     assert wait_for_studies(tmp_path, ["a", "b"], hours=1, refresh=refresh, poll_s=0) == 3
     assert wait_for_studies(tmp_path, ["a", "b"], hours=1, refresh=refresh, poll_s=0) == 0

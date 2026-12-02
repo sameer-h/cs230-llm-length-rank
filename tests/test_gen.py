@@ -1,11 +1,4 @@
-"""Tests for lenrank.gen: generation stages, resume, vLLM adapter, arms and analysis (CPU only).
-
-A tiny random Qwen2ForCausalLM with a byte-level BPE tokenizer and a Qwen-style chat template
-stands in for Qwen2.5-1.5B-Instruct. The word-level tokenizer of lenrank.testing_utils does
-not work here: transformers 5.x loads any directory whose config says model_type "qwen2" with
-Qwen2Tokenizer, which rebuilds a byte-level BPE from the vocabulary. The vLLM backend is
-exercised through a stand-in `vllm` module that records its calls.
-"""
+"""Tests for lenrank.gen."""
 from __future__ import annotations
 
 import json
@@ -28,19 +21,14 @@ CHAT_TEMPLATE = (
     "{%- if add_generation_prompt %}<|im_start|>assistant\n{% endif %}"
 )
 MAX_TOKENS = 8
-SCALE = 0.01  # test 10 prompts, train_l1 400, train_l4 100, train_l20 20, val 10
+SCALE = 0.01
 CHUNK_GENS = 64
 ROW_COLUMNS = ["prompt_hash", "split", "stage", "rank", "sample_idx", "prompt_len_qwen", "input_len",
                "resp_len", "finish_reason", "censored", "response"]
 
 
 def build_tiny_qwen(save_dir, seed: int = 0, eos_weight: float = 0.05) -> str:
-    """Save a tiny random Qwen2ForCausalLM plus tokenizer (chat template included) to save_dir.
-
-    Every token embedding gets a constant first coordinate and only the end-of-turn row of the
-    output layer reads it, so the model stops on its own with a moderate, version-independent
-    probability per step (about half of 8-token generations stop early).
-    """
+    """Save a tiny random Qwen model and tokenizer."""
     import torch
     from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
     from transformers import GenerationConfig, PreTrainedTokenizerFast, Qwen2Config, Qwen2ForCausalLM
@@ -65,7 +53,6 @@ def build_tiny_qwen(save_dir, seed: int = 0, eos_weight: float = 0.05) -> str:
         model.model.embed_tokens.weight[:, 0] = 5.0
         model.lm_head.weight[:, 0] = 0.0
         model.lm_head.weight[tok.eos_token_id, 0] = eos_weight
-    # Qwen2.5-Instruct style defaults, read by both backends.
     model.generation_config = GenerationConfig(do_sample=True, temperature=0.7, top_p=0.8, top_k=20,
                                                repetition_penalty=1.05, eos_token_id=stop, pad_token_id=tok.pad_token_id)
     model.save_pretrained(save_dir)
@@ -73,12 +60,12 @@ def build_tiny_qwen(save_dir, seed: int = 0, eos_weight: float = 0.05) -> str:
 
 
 def write_fake_processed(data_dir) -> dict[str, pd.DataFrame]:
-    """Processed splits with repeated prompts (same prompt_hash under another model, as in LMSYS)."""
+    """Small processed splits with repeated prompts."""
     df = make_fake_processed(1100, seed=3)
     df["split"] = np.where(np.arange(len(df)) < 800, "train", np.where(np.arange(len(df)) < 950, "val", "test"))
     dup = df.iloc[np.r_[0:150, 950:980]].copy()
     dup["model"] = "model-c"
-    dup["conversation_id"] = "a" + dup["conversation_id"]  # sorts first: becomes the representative
+    dup["conversation_id"] = "a" + dup["conversation_id"]
     dup["prompt"] = dup["prompt"].str.upper()
     full = pd.concat([df, dup], ignore_index=True)
     data_dir.mkdir(parents=True, exist_ok=True)
@@ -100,7 +87,7 @@ def env(tmp_path_factory):
     splits = write_fake_processed(data)
     tok = AutoTokenizer.from_pretrained(model)
     _, input_len, _ = generate.encode_prompts(tok, pd.concat(splits.values())["prompt"].tolist())
-    max_prompt = int(np.percentile(input_len, 85))  # about 15% of prompts are too long
+    max_prompt = int(np.percentile(input_len, 85))
     base = ["--data_dir", str(data), "--model", model, "--backend", "hf", "--device", "cpu",
             "--max_tokens", str(MAX_TOKENS), "--max_prompt_tokens", str(max_prompt),
             "--max_model_len", str(max_prompt + MAX_TOKENS), "--chunk_gens", str(CHUNK_GENS),
@@ -119,9 +106,6 @@ def targets():
     return {s: G.stage_target(G.STAGES[s], SCALE) for s in G.STAGE_ORDER}
 
 
-# ----------------------------------------------------------------------------- unit tests
-
-
 def test_trim_generated_finds_first_stop_token():
     gen = np.array([[5, 6, 2, 0, 0], [5, 6, 7, 8, 9], [2, 0, 0, 0, 0], [5, 0, 0, 0, 0]])
     length, stopped = generate.trim_generated(gen, [0, 2])
@@ -132,7 +116,7 @@ def test_trim_generated_finds_first_stop_token():
 def test_request_seeds_depend_on_stage_and_prompt_only():
     a = generate.request_seeds(0, "train_l1", ["h1", "h2", "h3"])
     np.testing.assert_array_equal(a, generate.request_seeds(0, "train_l1", ["h1", "h2", "h3"]))
-    np.testing.assert_array_equal(a[1:], generate.request_seeds(0, "train_l1", ["h2", "h3"]))  # chunking-free
+    np.testing.assert_array_equal(a[1:], generate.request_seeds(0, "train_l1", ["h2", "h3"]))
     assert not np.any(a == generate.request_seeds(0, "train_l4", ["h1", "h2", "h3"]))
     assert not np.any(a == generate.request_seeds(1, "train_l1", ["h1", "h2", "h3"]))
     assert len(set(a.tolist())) == 3 and a.min() >= 0 and a.max() + 20 < 2**31
@@ -151,10 +135,8 @@ def test_unique_prompts_dedup_order_and_representative(env, tmp_path):
     assert pool["prompt_hash"].is_unique and set(pool["prompt_hash"]) == set(train["prompt_hash"])
     pd.testing.assert_frame_equal(pool, G.unique_prompts(data, "train", seed=0))
     assert not pool["prompt_hash"].equals(G.unique_prompts(data, "train", seed=1)["prompt_hash"])
-    # representative text = row with the smallest conversation_id (the upper-cased duplicate here)
     rep = train.sort_values("conversation_id").drop_duplicates("prompt_hash").set_index("prompt_hash")["prompt"]
     assert (pool.set_index("prompt_hash")["prompt"] == rep.reindex(pool["prompt_hash"])).all()
-    # the order does not depend on the row order of the parquet file
     shuffled = tmp_path / "shuffled"
     shuffled.mkdir()
     train.sample(frac=1.0, random_state=5).to_parquet(shuffled / "train.parquet", index=False)
@@ -165,22 +147,19 @@ def test_variance_decomposition_and_ceiling_recover_known_icc():
     rng = np.random.default_rng(0)
     G_, n = 600, 20
     mu = rng.normal(size=G_)
-    y = np.repeat(mu, n) + rng.normal(size=G_ * n)  # ICC = 0.5
+    y = np.repeat(mu, n) + rng.normal(size=G_ * n)
     groups = np.repeat(np.arange(G_), n)
     vd = analyze_gen.variance_decomposition(y, groups)
     assert abs(vd["icc"] - 0.5) < 0.06 and abs(vd["var_within"] - 1.0) < 0.05
-    keep = rng.random(G_ * n) > 0.2  # unbalanced groups
+    keep = rng.random(G_ * n) > 0.2
     assert abs(analyze_gen.variance_decomposition(y[keep], groups[keep])["icc"] - 0.5) < 0.07
     df = pd.DataFrame({"prompt_hash": groups, "sample_idx": np.tile(np.arange(n), G_), "resp_len": np.exp(3 + y)})
     c = analyze_gen.resampling_ceiling(df, n_boot=20)
     assert abs(c["tau_r0_r1"] - 2 / np.pi * np.arcsin(0.5)) < 0.06
-    rho = 1.0 / np.sqrt((1 + 1 / 19) * 2)  # mean of 19 draws vs one draw
+    rho = 1.0 / np.sqrt((1 + 1 / 19) * 2)
     assert c["tau_mean_rest_r0"] > c["tau_r0_r1"]
     assert abs(c["tau_mean_rest_r0"] - 2 / np.pi * np.arcsin(rho)) < 0.08
     assert c["tau_r0_r1_ci95"][0] < c["tau_r0_r1"] < c["tau_r0_r1_ci95"][1]
-
-
-# ----------------------------------------------------------------------------- generate.py
 
 
 def test_stage_sizes_schema_and_censoring(env):
@@ -211,7 +190,6 @@ def test_stage_sizes_schema_and_censoring(env):
     np.testing.assert_array_equal(df["censored"], (df["finish_reason"] == "length") | (df["resp_len"] >= MAX_TOKENS))
     assert (df.loc[df["finish_reason"] == "length", "resp_len"] == MAX_TOKENS).all()
     assert 0.1 < df["censored"].mean() < 0.9
-    # skipped long prompts are counted, and kept prompts are re-countable with the tokenizer
     meta = json.loads((out / "prompts_train.json").read_text())
     assert meta["n_dropped_too_long"] > 0 and meta["n_kept"] + meta["n_dropped_too_long"] == meta["n_scanned"]
     pool = G.unique_prompts(env["data"], "test", 0).set_index("prompt_hash")["prompt"]
@@ -245,7 +223,7 @@ def test_rerun_is_a_noop_and_lost_chunk_is_regenerated_identically(env, tmp_path
     n_tp = len(pd.read_csv(out / "throughput.csv"))
     mtimes = {p: p.stat().st_mtime_ns for s in G.STAGE_ORDER for p in G.chunk_paths(out, s)}
     summary = run_gen(env, out, "--stage", "all")
-    assert summary["nothing_to_do"] and summary["backend"] is None  # no tokenizer or model loaded
+    assert summary["nothing_to_do"] and summary["backend"] is None
     assert len(pd.read_csv(out / "throughput.csv")) == n_tp
     assert all(p.stat().st_mtime_ns == t for p, t in mtimes.items())
 
@@ -255,7 +233,7 @@ def test_rerun_is_a_noop_and_lost_chunk_is_regenerated_identically(env, tmp_path
     summary = run_gen(env, out, "--stage", "train_l1")
     assert summary["stages"]["train_l1"]["chunks_written"] == 1
     assert len(pd.read_csv(out / "throughput.csv")) == n_tp + 1
-    pd.testing.assert_frame_equal(pd.read_parquet(lost), before)  # same seeds, same samples
+    pd.testing.assert_frame_equal(pd.read_parquet(lost), before)
 
 
 def test_changed_settings_are_refused(env, tmp_path):
@@ -392,9 +370,6 @@ def test_modal_launcher_spawns_detached_and_reports_monitoring(monkeypatch, caps
     assert "modal app logs ap-test -f" in output
 
 
-# ----------------------------------------------------------------------------- vLLM adapter
-
-
 class _SamplingParams:
     def __init__(self):
         self.n, self.max_tokens, self.seed = 1, 16, None
@@ -402,7 +377,7 @@ class _SamplingParams:
 
 
 class _LLM:
-    """Records the calls the vLLM backend makes; returns outputs in vLLM's structure."""
+    """Fake vLLM engine that records its calls."""
 
     instances: list = []
     fail: str | None = None
@@ -456,12 +431,11 @@ def test_vllm_backend_requests(env, tmp_path, fake_vllm):
     prompts = [p for call in llm.calls for p in call[0]]
     params = [sp for call in llm.calls for sp in call[1]]
     first = df.drop_duplicates("rank")
-    assert all(sp.n == 20 and sp.max_tokens == MAX_TOKENS for sp in params)  # one request per prompt
+    assert all(sp.n == 20 and sp.max_tokens == MAX_TOKENS for sp in params)
     np.testing.assert_array_equal([sp.seed for sp in params], generate.request_seeds(0, "test", first["prompt_hash"]))
     pool = G.unique_prompts(env["data"], "test", 0).set_index("prompt_hash")["prompt"]
     ids, _, _ = generate.encode_prompts(env["tok"], pool.loc[first["prompt_hash"]].tolist())
     assert [p["prompt_token_ids"] for p in prompts] == ids
-    # outputs are re-sorted by sample index; resp_len = len(token_ids)
     assert (df["response"] == "sample " + df["sample_idx"].astype(str)).all()
     np.testing.assert_array_equal(df["censored"], df["resp_len"] == MAX_TOKENS)
     assert json.loads((out / "sessions.jsonl").read_text().splitlines()[-1])["backend"] == "vllm"
@@ -487,9 +461,6 @@ def test_hf_backend_refuses_silent_cpu_run(env, tmp_path, monkeypatch):
         run_gen(env, tmp_path / "x", "--stage", "val", "--device", "auto")
 
 
-# ----------------------------------------------------------------------------- make_arms.py
-
-
 def test_make_arms_schema_budget_and_nesting(env, tmp_path):
     out, tg = tmp_path / "arms", targets()
     summary = make_arms.main(["--gen_dir", str(env["out"]), "--data_dir", str(env["data"]), "--out_dir", str(out)])
@@ -509,10 +480,10 @@ def test_make_arms_schema_budget_and_nesting(env, tmp_path):
             assert df["sample_idx"].dtype == np.int32 and df["censored"].dtype == bool
             assert (df["prompt"].to_numpy() == reps[split].loc[df["prompt_hash"]].to_numpy()).all()
         train = frames[arm, "train"]
-        assert len(train) == tg[stage] * k == tg["train_l1"]  # equal generation budget across arms
+        assert len(train) == tg[stage] * k == tg["train_l1"]
         assert train.groupby("prompt_hash")["sample_idx"].nunique().eq(k).all()
         ranks = l1.loc[train["prompt_hash"].unique(), "rank"]
-        assert set(ranks) == set(range(tg[stage]))  # the first n prompts of the permutation
+        assert set(ranks) == set(range(tg[stage]))
         assert (train["prompt_len"].to_numpy() == l1.loc[train["prompt_hash"], "prompt_len_qwen"].to_numpy()).all()
     for split, n in (("val", tg["val"] * 4), ("test", tg["test"] * 20)):
         assert len(frames["arm_1x", split]) == n
@@ -525,7 +496,7 @@ def test_make_arms_on_partial_generation(env, tmp_path):
     gen = tmp_path / "partial"
     for s in ("test", "train_l1", "train_l4"):
         shutil.copytree(env["out"] / s, gen / s)
-    G.chunk_paths(gen, "train_l4")[-1].unlink()  # train_l4 unfinished
+    G.chunk_paths(gen, "train_l4")[-1].unlink()
     out = tmp_path / "arms"
     summary = make_arms.main(["--gen_dir", str(gen), "--data_dir", str(env["data"]), "--out_dir", str(out)])
     a1, a4, a20 = (summary["arms"][a] for a in ("arm_1x", "arm_4x", "arm_20x"))
@@ -534,9 +505,6 @@ def test_make_arms_on_partial_generation(env, tmp_path):
     assert not a20["written"] and a20["missing_stages"] == ["train_l20"]
     assert not (out / "arm_1x" / "val.parquet").exists() and not (out / "arm_20x").exists()
     assert len(pd.read_parquet(out / "arm_4x" / "train.parquet")) == 4 * a4["train"]["n_prompts"]
-
-
-# ----------------------------------------------------------------------------- analyze_gen.py
 
 
 def test_analyze_gen_outputs(env, tmp_path):
@@ -560,7 +528,7 @@ def test_analyze_gen_outputs(env, tmp_path):
     assert tp["available"] and tp["reference"]["stage"] == "test" and tp["reference"]["backend"] == "hf"
     assert tp["gpu_hours_main"] > 0 and tp["gpu_hours_main_plus_val"] > tp["gpu_hours_main"]
     assert set(tp["stage_rate_source"].values()) == {"measured"}
-    first_test_chunk = 4 * 20  # the session's first chunk is left out of the steady-state rate
+    first_test_chunk = 4 * 20
     assert tp["reference"]["n_gen_steady"] == targets()["test"] * 20 - first_test_chunk
     assert res["prompt_filter"]["train"]["n_dropped_too_long"] > 0
     assert json.loads((out / "gen_summary.json").read_text())["throughput"]["budget_main"] == 122_000
@@ -623,8 +591,7 @@ def test_stage_configs_are_written_once_before_parallel_workers(env, tmp_path, m
     assert [c["stage"] for c in configs] == ["train_l1", "train_l4"]
     paths = [out / s / generate.STAGE_CONFIG for s in ("train_l1", "train_l4")]
     before = [p.read_bytes() for p in paths]
-    assert not G.chunk_paths(out, "train_l1")  # nothing is generated here
-    # A worker that starts later finds its settings already there and leaves the file alone.
+    assert not G.chunk_paths(out, "train_l1")
     monkeypatch.setattr(generate, "_utc_now", lambda: "2099-01-01T00:00:00Z")
     run_gen(env, out, "--stage", "train_l1", "--shard", "0/2")
     assert [p.read_bytes() for p in paths] == before
@@ -635,7 +602,7 @@ def test_stage_configs_are_written_once_before_parallel_workers(env, tmp_path, m
 def test_unreadable_stage_config_is_rewritten(env, tmp_path):
     out = tmp_path / "torn"
     (out / "train_l1").mkdir(parents=True)
-    (out / "train_l1" / generate.STAGE_CONFIG).write_text("")  # a reader caught another worker's write half way
+    (out / "train_l1" / generate.STAGE_CONFIG).write_text("")
     run_gen(env, out, "--stage", "train_l1", "--shard", "0/2")
     saved = json.loads((out / "train_l1" / generate.STAGE_CONFIG).read_text())
     assert saved["n_prompts"] == targets()["train_l1"] and G.chunk_paths(out, "train_l1")

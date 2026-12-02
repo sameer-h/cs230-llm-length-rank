@@ -1,4 +1,4 @@
-"""Tests for lenrank.sim.simulator: reference equivalence, queueing theory, experiment driver."""
+"""Tests for lenrank.sim.simulator."""
 from __future__ import annotations
 
 import math
@@ -17,7 +17,7 @@ from lenrank.sim.simulator import (
 
 
 def _reference_queue(a, s, p):
-    """Naive O(n^2) non-preemptive priority queue, written directly from the definition."""
+    """Slow O(n^2) priority queue, for comparison."""
     n = len(a)
     done = np.zeros(n, dtype=bool)
     comp = np.empty(n)
@@ -35,23 +35,20 @@ def _reference_queue(a, s, p):
 
 
 def _sjf_theory(sizes, probs, lam):
-    """Per-size mean wait for non-preemptive SJF in M/G/1 (Cobham 1954; Phipps 1956)."""
+    """Mean wait by size for non-preemptive SJF in M/G/1."""
     es2 = probs @ sizes**2
-    rho_le = lam * np.cumsum(probs * sizes)       # rho(x)
-    rho_lt = np.concatenate(([0.0], rho_le[:-1]))  # rho(x-)
+    rho_le = lam * np.cumsum(probs * sizes)
+    rho_lt = np.concatenate(([0.0], rho_le[:-1]))
     return lam * es2 / (2 * (1 - rho_lt) * (1 - rho_le))
 
 
-# --------------------------------------------------------------------------------------
-# simulate_queue correctness
-# --------------------------------------------------------------------------------------
 def test_matches_reference_with_ties():
     rng = np.random.default_rng(0)
     for trial in range(300):
         n = int(rng.integers(1, 40))
-        a = rng.integers(0, 3 * n + 1, size=n).astype(float)  # unsorted, with ties
-        s = rng.integers(0, 6, size=n).astype(float)          # includes zero service
-        p = rng.integers(0, 4, size=n).astype(float)          # heavy priority ties
+        a = rng.integers(0, 3 * n + 1, size=n).astype(float)
+        s = rng.integers(0, 6, size=n).astype(float)
+        p = rng.integers(0, 4, size=n).astype(float)
         if trial % 3 == 0:
             p = s.copy()
         np.testing.assert_array_equal(simulate_queue(a, s, p), _reference_queue(a, s, p))
@@ -65,7 +62,7 @@ def test_fcfs_matches_lindley_recursion():
     comp = simulate_queue(a, s, a)
     expected = np.empty(n)
     t = -math.inf
-    for k in range(n):  # Lindley (1952): C_k = max(C_{k-1}, A_k) + S_k
+    for k in range(n):
         t = max(t, a[k]) + s[k]
         expected[k] = t
     np.testing.assert_array_equal(comp, expected)
@@ -82,14 +79,13 @@ def test_schedule_is_feasible_and_work_conserving():
         start = comp - s
         assert np.all(start >= a - 1e-9)
         order = np.argsort(start)
-        assert np.all(start[order][1:] >= comp[order][:-1] - 1e-9)  # one job at a time
+        assert np.all(start[order][1:] >= comp[order][:-1] - 1e-9)
         makespans.append(comp.max())
-    # Every work-conserving policy has the same busy periods, hence the same makespan.
     np.testing.assert_allclose(makespans, makespans[0], rtol=1e-12)
 
 
 def test_batch_regret_identity_end_to_end():
-    """All requests present at t=0: simulated excess over SJF equals the metric's regret."""
+    """With all requests present at t=0, regret matches the metric."""
     rng = np.random.default_rng(3)
     n = 500
     L = rng.integers(1, 80, size=n).astype(float)
@@ -98,12 +94,10 @@ def test_batch_regret_identity_end_to_end():
     i, j = np.triu_indices(n, k=1)
     W = np.abs(L[i] - L[j]).sum()
 
-    s = L + rng.normal(0, 20, size=n)  # distinct scores
+    s = L + rng.normal(0, 20, size=n)
     excess = simulate_queue(zeros, L, s).sum() - best
     assert excess / (W / 2) == pytest.approx(M.normalized_batch_regret(L, s), rel=1e-12)
 
-    # Tied scores: the simulator breaks ties by input index; averaging over the input order
-    # and its reverse gives the expected excess under random tie breaking.
     s_tied = np.floor(L / 10)
     up = simulate_queue(zeros, L, s_tied).sum() - best
     down = simulate_queue(zeros, L[::-1], s_tied[::-1]).sum() - best
@@ -121,14 +115,11 @@ def test_validation():
     assert simulate_queue([], [], []).shape == (0,)
 
 
-# --------------------------------------------------------------------------------------
-# Queueing theory
-# --------------------------------------------------------------------------------------
 def test_fcfs_mean_wait_matches_pollaczek_khinchine():
-    """M/G/1 FCFS with lognormal service at rho = 0.7 (sd of the estimate is about 0.8%)."""
+    """FCFS mean wait matches the Pollaczek-Khinchine formula."""
     rng = np.random.default_rng(2025)
     n, rho, sigma = 2_000_000, 0.7, 1.0
-    s = rng.lognormal(-sigma**2 / 2, sigma, size=n)  # E[S] = 1, E[S^2] = exp(sigma^2)
+    s = rng.lognormal(-sigma**2 / 2, sigma, size=n)
     lam = rho
     a = np.cumsum(rng.exponential(1 / lam, size=n))
     wait = simulate_queue(a, s, a) - a - s
@@ -138,7 +129,7 @@ def test_fcfs_mean_wait_matches_pollaczek_khinchine():
 
 
 def test_sjf_matches_cobham_phipps_formula():
-    """Non-preemptive SJF with true sizes on a discrete size distribution at rho = 0.8."""
+    """SJF waits match the Cobham-Phipps formula."""
     rng = np.random.default_rng(2026)
     sizes = np.array([1.0, 2.0, 4.0, 8.0, 16.0])
     probs = np.array([0.35, 0.25, 0.20, 0.12, 0.08])
@@ -155,20 +146,16 @@ def test_sjf_matches_cobham_phipps_formula():
     per_class = np.bincount(cls, weights=wait, minlength=sizes.size) / np.bincount(cls)
     np.testing.assert_allclose(per_class, theory, rtol=0.04)
     assert wait.mean() == pytest.approx(probs @ theory, rel=0.02)
-    # Sanity: SJF beats FCFS (Pollaczek-Khinchine) on mean wait at this load.
     assert probs @ theory < lam * (probs @ sizes**2) / (2 * (1 - rho))
 
 
-# --------------------------------------------------------------------------------------
-# run_experiment
-# --------------------------------------------------------------------------------------
 @pytest.fixture(scope="module")
 def pool():
     rng = np.random.default_rng(42)
     L = np.maximum(1, np.round(rng.lognormal(4.0, 1.0, size=800))).astype(np.int64)
     scores = {
-        "monotone": 2.0 * L + 1.0,                 # same order as the oracle
-        "constant": np.zeros(L.size),              # all ties -> arrival order
+        "monotone": 2.0 * L + 1.0,
+        "constant": np.zeros(L.size),
         "noisy": np.log(L) + rng.normal(0, 0.7, size=L.size),
     }
     return L, scores
@@ -193,7 +180,7 @@ def test_run_experiment_schema(small_df):
 
 
 def test_run_experiment_common_random_numbers(small_df):
-    """Identical requests and arrivals per (load, seed): equivalent priorities give equal rows."""
+    """Every scheduler sees the same requests and arrivals."""
     df = small_df.set_index(["load", "seed", "method"]).sort_index()
     metrics = RESULT_COLUMNS[3:]
     for alias, builtin in [("monotone", "oracle"), ("constant", "fcfs")]:
@@ -215,7 +202,6 @@ def test_run_experiment_reproducible_and_scales(pool):
     base = run_experiment(L, scores, seed=3, **kw)
     pd.testing.assert_frame_equal(base, run_experiment(L, scores, seed=3, **kw))
     assert not base.equals(run_experiment(L, scores, seed=4, **kw))
-    # Doubling time per token doubles every latency and leaves normalized latency unchanged.
     doubled = run_experiment(L, scores, seed=3, time_per_token=2.0, **kw)
     time_cols = ["mean_latency", "p50_latency", "p90_latency", "p99_latency", "mean_wait"]
     np.testing.assert_allclose(doubled[time_cols], 2 * base[time_cols], rtol=1e-12)
@@ -223,7 +209,7 @@ def test_run_experiment_reproducible_and_scales(pool):
 
 
 def test_run_experiment_load_calibration_matches_theory(pool):
-    """Resampling the pool gives a discrete service law, so P-K and Cobham-Phipps apply."""
+    """Simulated waits match queueing theory."""
     L, _ = pool
     rho = 0.5
     df = run_experiment(L, {}, loads=[rho], n_requests=20000, n_seeds=10, seed=0)
@@ -247,9 +233,6 @@ def test_run_experiment_validation(pool):
         run_experiment(np.r_[L, 0], {}, loads=[0.5], n_requests=10, n_seeds=1)
 
 
-# --------------------------------------------------------------------------------------
-# paired_bootstrap_ci
-# --------------------------------------------------------------------------------------
 def _toy_df(values_a, values_b, load=0.8):
     m = len(values_a)
     return pd.DataFrame({
@@ -277,7 +260,7 @@ def test_bootstrap_pairs_by_seed_and_is_reproducible():
     b = rng.uniform(50, 150, size=20)
     a = b * 0.9 + rng.normal(0, 1, size=20)
     df = _toy_df(a, b)
-    shuffled = df.sample(frac=1.0, random_state=0)  # row order must not matter
+    shuffled = df.sample(frac=1.0, random_state=0)
     out = paired_bootstrap_ci(df, "a", "b", load=0.8, seed=5)
     assert out == paired_bootstrap_ci(shuffled, "a", "b", load=0.8, seed=5)
     assert out["lo"] <= out["mean_diff"] <= out["hi"] < 0

@@ -1,4 +1,4 @@
-"""Tests for lenrank.arms_study and the Modal arm-study launcher (CPU, tiny encoder)."""
+"""Tests for the arm study and its Modal launcher."""
 from __future__ import annotations
 
 import json
@@ -19,7 +19,7 @@ MODEL = launcher.MODEL_TAG
 
 
 def fake_split(n_prompts: int, k: int, seed: int) -> pd.DataFrame:
-    """n_prompts prompts with k sampled answers each, in the arm schema."""
+    """A small fake split in the arm schema."""
     base = make_fake_processed(n_prompts, models_=(MODEL,), seed=seed)
     rng = np.random.default_rng(seed + 1)
     rows = base.loc[base.index.repeat(k)].reset_index(drop=True)
@@ -40,7 +40,7 @@ def study(tmp_path_factory):
     pool = fake_split(240, 4, seed=3)
     arms = {"arm_1x": pool[pool["sample_idx"] == 0],
             "arm_4x": pool[pool["prompt_hash"].isin(pool["prompt_hash"].unique()[:60])]}
-    assert len(arms["arm_1x"]) == len(arms["arm_4x"]) == 240  # equal budget
+    assert len(arms["arm_1x"]) == len(arms["arm_4x"]) == 240
     for arm, frame in arms.items():
         (root / "arms" / arm).mkdir(parents=True)
         frame.reset_index(drop=True).to_parquet(root / "arms" / arm / "train.parquet", index=False)
@@ -99,11 +99,11 @@ def test_pinball_and_quantile_predictions():
 def test_paired_bootstrap_recovers_a_known_difference():
     rng = np.random.default_rng(0)
     base = rng.gamma(2.0, 50.0, size=(1, 400))
-    a = base + rng.normal(0, 1, size=(3, 400)) + 5.0  # a is worse by 5 on every prompt
+    a = base + rng.normal(0, 1, size=(3, 400)) + 5.0
     b = base + rng.normal(0, 1, size=(3, 400))
     res = A.paired_bootstrap(a, b, n_boot=2000, seed=1)
     assert res["diff"] == pytest.approx(a.mean() - b.mean()) and res["ci_lo"] < res["diff"] < res["ci_hi"]
-    assert 4.5 < res["ci_lo"] and res["ci_hi"] < 5.5 and res["p_two_sided"] == 0.0  # pairing removes the prompt noise
+    assert 4.5 < res["ci_lo"] and res["ci_hi"] < 5.5 and res["p_two_sided"] == 0.0
     same = A.paired_bootstrap(b[:1], b[:1], n_boot=200)
     assert same["diff"] == 0 and same["ci_lo"] == same["ci_hi"] == 0 and same["p_two_sided"] == 1.0
     with pytest.raises(ValueError, match="same prompts"):
@@ -116,13 +116,11 @@ def test_analyze_end_to_end(study):
     per_run, summary, pairwise = res["per_run"], res["summary"], res["pairwise"]
     assert len(per_run) == 12 and set(per_run["head"]) == {"dist", "l1", "gaussian"}
     assert per_run["selected_epoch"].between(1, 3).all() and (per_run["n_prompts"] == 80).all() and (per_run["n"] == 480).all()
-    # The per-run CRPS equals what lenrank.eval_dist reports for the same predictions.
     eval_dist.main(["--preds_dir", str(study["runs"]), "--runs", "dist-4x-s1", "--split", "test",
                     "--out_dir", str(study["root"] / "eval_one")])
     ref = pd.read_csv(study["root"] / "eval_one" / "metrics.csv").iloc[0]
     row = per_run[(per_run["head"] == "dist") & (per_run["arm"] == "4x") & (per_run["seed"] == 1)].iloc[0]
     assert row["crps"] == pytest.approx(ref["crps"]) and row["kendall_tau_b"] == pytest.approx(ref["kendall_tau_b"])
-    # A point forecast's pinball loss at the median is half its absolute error (= its CRPS).
     l1 = per_run[per_run["head"] == "l1"]
     np.testing.assert_allclose(l1["pinball_50"], 0.5 * l1["crps"], rtol=1e-9)
     assert l1["below_q90"].isna().all() and per_run.loc[per_run["head"] != "l1", "below_q90"].between(0, 1).all()
@@ -163,7 +161,7 @@ def test_analyze_merges_a_separately_trained_baseline(study, tmp_path):
     assert list(res["summary"]["head"].unique()) == ["dist", "gaussian", "tie", "l1"]
     heads = pairwise[(pairwise["comparison"] == "heads") & (pairwise["metric"] == "crps") & (pairwise["within"] == "4x")]
     assert {(a, b) for a, b in zip(heads["a"], heads["b"])} >= {("dist", "tie"), ("gaussian", "tie"), ("tie", "l1")}
-    assert not ((pairwise["comparison"] == "arms") & (pairwise["within"] == "tie")).any()  # tie has one arm here
+    assert not ((pairwise["comparison"] == "arms") & (pairwise["within"] == "tie")).any()
     with pytest.raises(ValueError, match="exists in both"):
         A.analyze([study["runs"], study["runs"]], tmp_path / "dup", n_boot=10)
 
@@ -248,23 +246,23 @@ def test_run_remote_trains_scores_and_resumes(tmp_path, monkeypatch, study):
     assert (run_dir / "model.pt").exists() and (run_dir / "test_probs.npy").exists() and Volume.commits >= 2
 
     stamp = (run_dir / "meta.json").stat().st_mtime_ns
-    assert launcher.run_remote.local(spec, "unit", "arms", source)["skipped"] is True  # finished runs are kept
+    assert launcher.run_remote.local(spec, "unit", "arms", source)["skipped"] is True
     assert (run_dir / "meta.json").stat().st_mtime_ns == stamp
     with pytest.raises(ValueError, match="different configuration"):
         launcher.run_remote.local({**spec, "patience": 5}, "unit", "arms", source)
 
-    (run_dir / "status.json").write_text(json.dumps({"state": "running"}))  # an interrupted attempt is redone
+    (run_dir / "status.json").write_text(json.dumps({"state": "running"}))
     (run_dir / "leftover.txt").write_text("stale")
     assert launcher.run_remote.local(spec, "unit", "arms", source)["state"] == "evaluated"
     assert not (run_dir / "leftover.txt").exists()
 
-    gauss = {**spec, "head": "gaussian", "run_id": "gaussian-4x-s0"}  # per-epoch snapshots stay off the Volume
+    gauss = {**spec, "head": "gaussian", "run_id": "gaussian-4x-s0"}
     assert launcher.run_remote.local(gauss, "unit", "arms", source)["state"] == "evaluated"
     gauss_dir = tmp_path / "arm_runs/unit/gaussian-4x-s0"
     assert (gauss_dir / "test.parquet").exists() and (gauss_dir / "val_history.csv").exists()
     assert not (gauss_dir / "epochs").exists() and not (gauss_dir / "model.pt").exists()
 
-    with pytest.raises(SystemExit):  # failures are recorded before they propagate
+    with pytest.raises(SystemExit):
         launcher.run_remote.local({**spec, "run_id": "dist-4x-s9", "head": "no-such-head"}, "unit", "arms", source)
     failed = json.loads((tmp_path / "arm_runs/unit/dist-4x-s9/status.json").read_text())
     assert failed["state"] == "failed" and failed["error"]
@@ -304,7 +302,6 @@ def test_ranking_head_selects_by_validation_tau_and_is_not_scored(tmp_path, monk
     assert result["state"] == "evaluated" and result["selection"]["criterion"] == "val_tau"
     assert "score" in pd.read_parquet(run_dir / "test.parquet").columns and not (run_dir / "eval_test").exists()
 
-    # a study with nothing to score finishes without the comparison step
     monkeypatch.setattr(launcher.run_remote, "spawn", lambda spec, *a: Call())
     monkeypatch.setattr(launcher.analyze_remote, "spawn", lambda *a: pytest.fail("no analysis for ranking heads"))
     status = launcher.study_remote.local([spec], "rank", "arms", {"source_sha256": "abc"})
@@ -355,7 +352,7 @@ def test_study_coordinator_waits_for_arms_that_are_still_being_built(tmp_path, m
 
         def reload(self):
             Volume.reloads += 1
-            if Volume.reloads == 3:  # the arms land on the Volume while the coordinator waits
+            if Volume.reloads == 3:
                 (tmp_path / "late").mkdir()
                 (tmp_path / "late" / "cap_report.json").write_text("{}")
 

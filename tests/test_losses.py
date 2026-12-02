@@ -1,4 +1,4 @@
-"""Unit tests for lenrank.losses (CPU, fast)."""
+"""Tests for lenrank.losses."""
 from __future__ import annotations
 
 import itertools
@@ -10,9 +10,6 @@ import torch
 
 from lenrank import dist as D
 from lenrank import losses as L
-
-
-# ----------------------------------------------------------------------------- references
 
 
 def ref_pairwise(s, lengths, weighted, group=None) -> float:
@@ -30,7 +27,7 @@ def ref_pairwise(s, lengths, weighted, group=None) -> float:
 
 
 def ref_listmle_nll(s, perm) -> float:
-    """-log Plackett-Luce probability of `perm` (item ids, first = top) under scores s."""
+    """Negative log Plackett-Luce probability of a permutation."""
     s = np.asarray(s, float)
     nll = 0.0
     for k in range(len(perm)):
@@ -40,7 +37,7 @@ def ref_listmle_nll(s, perm) -> float:
 
 
 def ref_listmle(s, lengths, group=None) -> float:
-    """ListMLE averaged over items in lists of size >= 2 (distinct lengths within groups)."""
+    """Loop-based reference for listmle_loss."""
     s, lengths = np.asarray(s, float), np.asarray(lengths, float)
     g = np.zeros(len(s)) if group is None else np.asarray(group)
     total, count = 0.0, 0
@@ -56,9 +53,6 @@ def ref_listmle(s, lengths, group=None) -> float:
 
 def t(x, dtype=torch.float32, grad=False):
     return torch.tensor(x, dtype=dtype, requires_grad=grad)
-
-
-# ----------------------------------------------------------------------------- pairwise
 
 
 def test_pair_mask_orientation_and_groups():
@@ -78,7 +72,7 @@ def test_pairwise_matches_loop_reference(weighted, use_group):
     for _ in range(5):
         n = 12
         s = rng.normal(size=n) * 2
-        lengths = rng.integers(1, 6, size=n).astype(float)  # many ties
+        lengths = rng.integers(1, 6, size=n).astype(float)
         group = rng.integers(0, 3, size=n) if use_group else None
         got = L.pairwise_logistic_loss(t(s), t(lengths), weighted=weighted,
                                        group=None if group is None else torch.tensor(group)).item()
@@ -86,7 +80,7 @@ def test_pairwise_matches_loop_reference(weighted, use_group):
 
 
 def test_weighted_equals_unweighted_when_all_gaps_equal():
-    lengths = t([10.0, 20.0, 10.0, 20.0, 20.0, 10.0])  # every valid pair has gap 10
+    lengths = t([10.0, 20.0, 10.0, 20.0, 20.0, 10.0])
     s = t([0.3, -1.2, 2.0, 0.1, 0.7, -0.4])
     a = L.pairwise_logistic_loss(s, lengths, weighted=False)
     b = L.pairwise_logistic_loss(s, lengths, weighted=True)
@@ -94,15 +88,12 @@ def test_weighted_equals_unweighted_when_all_gaps_equal():
 
 
 def test_weighted_upweights_large_gaps():
-    # Two misordered pairs: a small-gap pair and a large-gap pair. The weighted loss
-    # penalizes the large-gap mistake more than the unweighted loss does.
     lengths = t([1.0, 2.0, 100.0])
-    s = t([0.0, 0.0, -1.0])  # item 2 (longest) gets the lowest score
+    s = t([0.0, 0.0, -1.0])
     s_w = s.clone().requires_grad_()
     s_u = s.clone().requires_grad_()
     L.pairwise_logistic_loss(s_w, lengths, weighted=True).backward()
     L.pairwise_logistic_loss(s_u, lengths, weighted=False).backward()
-    # the push on the longest item's score is stronger under latency weighting
     assert s_w.grad[2] < s_u.grad[2] < 0
 
 
@@ -135,15 +126,14 @@ def test_loss_lower_when_scores_follow_lengths(loss):
 def test_group_masking_ignores_cross_group_order():
     lengths = t([1.0, 2.0, 3.0, 4.0])
     group = torch.tensor([0, 0, 1, 1])
-    s1 = t([0.0, 1.0, -5.0, -4.0])  # group 1 scored below group 0: cross-group "misorders"
-    s2 = t([0.0, 1.0, 10.0, 11.0])  # same within-group gaps, cross-group correct
+    s1 = t([0.0, 1.0, -5.0, -4.0])
+    s2 = t([0.0, 1.0, 10.0, 11.0])
     for fn in (
         lambda s: L.pairwise_logistic_loss(s, lengths, group=group),
         lambda s: L.pairwise_logistic_loss(s, lengths, weighted=True, group=group),
         lambda s: L.listmle_loss(s, lengths, group=group),
     ):
         assert fn(s1).item() == pytest.approx(fn(s2).item(), rel=1e-6)
-    # without groups the cross-group misorder is penalized
     assert L.pairwise_logistic_loss(s1, lengths).item() > L.pairwise_logistic_loss(s2, lengths).item()
 
 
@@ -212,14 +202,14 @@ def test_numerically_stable_for_extreme_scores_and_bf16():
 
 
 def test_weighted_misorder_equals_extra_waiting_of_batch_schedule():
-    """The motivating identity: sum of gaps over misordered pairs = extra total completion time."""
+    """Misordered gaps equal the extra waiting time of the schedule."""
     rng = np.random.default_rng(1)
     lengths = rng.integers(1, 200, size=30).astype(float)
     s = rng.normal(size=30)
     total = lambda order: np.cumsum(lengths[order]).sum()  # noqa: E731  (sum of completion times)
     extra = total(np.argsort(s)) - total(np.argsort(lengths))
     dL = lengths[None, :] - lengths[:, None]
-    misordered = (dL > 0) & (s[:, None] > s[None, :])  # i shorter but scored higher than j
+    misordered = (dL > 0) & (s[:, None] > s[None, :])
     assert extra == pytest.approx((dL * misordered).sum())
 
 
@@ -227,7 +217,6 @@ def test_l1_loss_scale_and_cap():
     lengths = t([10.0, 200.0, 5000.0])
     s = t([0.2, 1.0, 3.0], grad=True)
     loss = L.l1_loss(s, lengths, scale=100.0, cap=2048)
-    # targets 0.1, 2.0, 20.48 (clipped at the cap)
     assert loss.item() == pytest.approx((0.1 + 1.0 + 17.48) / 3, rel=1e-6)
     loss.backward()
     np.testing.assert_allclose(s.grad.numpy(), [1 / 3, -1 / 3, -1 / 3], rtol=1e-6)
@@ -249,15 +238,12 @@ def test_dist_nll_loss_wraps_censored_nll():
     assert a.item() == pytest.approx(D.censored_nll(p, y.numpy(), edges, cens.numpy()), rel=1e-5)
 
 
-# ----------------------------------------------------------------------------- ListMLE
-
-
 def test_listmle_matches_bruteforce():
     rng = np.random.default_rng(2)
     for _ in range(5):
         n = 7
         s = rng.normal(size=n)
-        lengths = rng.permutation(n).astype(float) * 10 + 1  # distinct
+        lengths = rng.permutation(n).astype(float) * 10 + 1
         got = L.listmle_loss(t(s), t(lengths)).item()
         assert got == pytest.approx(ref_listmle(s, lengths), rel=1e-5)
         group = np.array([0, 0, 0, 1, 1, 2, 1])
@@ -271,7 +257,7 @@ def test_listmle_is_a_normalized_plackett_luce_likelihood():
     total = 0.0
     for perm in itertools.permutations(range(n)):
         lengths = np.empty(n)
-        lengths[list(perm)] = np.arange(n, 0, -1)  # perm[0] is the longest
+        lengths[list(perm)] = np.arange(n, 0, -1)
         total += math.exp(-n * L.listmle_loss(t(s), t(lengths)).item())
     assert total == pytest.approx(1.0, rel=1e-5)
 
@@ -288,9 +274,6 @@ def test_listmle_tie_break_picks_a_valid_permutation():
     assert len(seen) == 2, "both tie orders should occur with random tie breaking"
     for x in seen:
         assert any(abs(x - v) < 1e-5 for v in valid)
-
-
-# ----------------------------------------------------------------------------- buckets
 
 
 def test_quantile_bucket_edges_equal_mass():
@@ -316,7 +299,7 @@ def test_uniform_bucket_edges_and_assignment_rules():
     np.testing.assert_allclose(edges, np.arange(10, 100, 10))
     x = np.array([0.0, 10.0, 10.5, 99.0, 100.0, 1e6])
     ids = L.assign_buckets(x, edges)
-    np.testing.assert_array_equal(ids, [0, 0, 1, 9, 9, 9])  # a length equal to an edge goes low
+    np.testing.assert_array_equal(ids, [0, 0, 1, 9, 9, 9])
     np.testing.assert_array_equal(L.assign_buckets(torch.tensor(x, dtype=torch.float32), edges).numpy(), ids)
 
 

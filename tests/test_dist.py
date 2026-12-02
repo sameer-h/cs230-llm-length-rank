@@ -1,5 +1,4 @@
-"""Tests for lenrank.dist (bins, CDF, quantiles, CRPS, coverage, censored NLL) and the
-distribution / L1 training and evaluation path (CPU, tiny encoder)."""
+"""Tests for lenrank.dist and the distribution and L1 training path."""
 from __future__ import annotations
 
 import json
@@ -20,9 +19,6 @@ EDGES = D.make_log_bins(CAP, 64)
 B = len(EDGES)
 
 
-# ----------------------------------------------------------------------------- helpers
-
-
 def random_probs(rng, n, alpha=0.5, overflow=True):
     P = rng.dirichlet(np.full(B, alpha), size=n)
     if not overflow:
@@ -32,18 +28,18 @@ def random_probs(rng, n, alpha=0.5, overflow=True):
 
 
 def discretized_lognormal(mu, sigma, edges=EDGES):
-    """Bin probabilities of a lognormal(mu, sigma) length; mass above the cap goes to overflow."""
+    """Bin probabilities of a log-normal length."""
     from scipy.stats import norm
 
     cdf = norm.cdf((np.log(edges) - mu) / sigma)
-    p = np.diff(np.concatenate([[0.0], cdf]))  # mass below edges[0] folds into bin 0
+    p = np.diff(np.concatenate([[0.0], cdf]))
     p = np.append(p[1:], 1.0 - cdf[-1])
     p[0] += norm.cdf(-mu / sigma)
     return p / p.sum()
 
 
 def sample_binned(P, rng, edges=EDGES):
-    """Draw one length per row: a bin from P, then log-uniform inside it; overflow -> cap (censored)."""
+    """Draw one length per row."""
     n, b = P.shape[0], len(edges)
     k = np.minimum((P.cumsum(axis=1) < rng.random(n)[:, None]).sum(axis=1), b - 1)
     kf = np.minimum(k, b - 2)
@@ -54,11 +50,7 @@ def sample_binned(P, rng, edges=EDGES):
 
 
 def crps_kernel_reference(p, y, edges=EDGES, m=4000):
-    """CRPS(F, y) = E|X - y| - 0.5 E|X - X'| (Gneiting and Raftery 2007, eq. 21) on a fine discretization.
-
-    X is the binned distribution clipped at the cap, whose CRPS over the real line equals the
-    CRPS over [1, cap] of the unclipped forecast.
-    """
+    """CRPS from its kernel form (Gneiting and Raftery, 2007)."""
     le = np.log(edges)
     u = (np.arange(m) + 0.5) / m
     x = np.exp(le[:-1, None] + u[None, :] * np.diff(le)[:, None]).ravel()
@@ -69,9 +61,6 @@ def crps_kernel_reference(p, y, edges=EDGES, m=4000):
     C = np.cumsum(w)
     e_xx = 2.0 * np.sum(w * x * ((C - w) - (1.0 - C)))
     return float(np.sum(w * np.abs(x - y)) - 0.5 * e_xx)
-
-
-# ----------------------------------------------------------------------------- bins
 
 
 def test_make_log_bins_shape_endpoints_and_spacing():
@@ -100,18 +89,15 @@ def test_censored_flags_column_or_cap():
     np.testing.assert_array_equal(D.censored_flags(y, CAP, [False, False, True, False, False]), [0, 0, 1, 1, 0])
 
 
-# ----------------------------------------------------------------------------- CDF, quantiles, mean
-
-
 def test_cdf_on_grid_uniform_log_and_overflow():
     P = np.zeros((2, B))
-    P[0, :-1] = 1.0  # uniform over the finite bins -> F(z) = log z / log cap
+    P[0, :-1] = 1.0
     P[1, :-1], P[1, -1] = 0.7 / 63, 0.3
     z = np.array([0.5, 1.0, 3.0, 100.0, 2048.0, 5000.0])
     F = D.probs_to_cdf_on_grid(P, EDGES, z)
     np.testing.assert_allclose(F[0, 1:5], np.log(z[1:5]) / np.log(CAP), atol=1e-12)
     assert F[0, 0] == 0.0 and F[1, 0] == 0.0
-    assert F[1, 4] == pytest.approx(0.7) and F[1, 5] == pytest.approx(0.7)  # overflow mass sits above the cap
+    assert F[1, 4] == pytest.approx(0.7) and F[1, 5] == pytest.approx(0.7)
     rng = np.random.default_rng(0)
     Fg = D.probs_to_cdf_on_grid(random_probs(rng, 20), EDGES, np.geomspace(1, CAP, 300))
     assert np.all(np.diff(Fg, axis=1) >= -1e-12)
@@ -126,9 +112,9 @@ def test_quantiles_exact_and_monotone():
     qs = [0.05, 0.25, 0.5, 0.75, 0.95]
     Q = D.quantiles(P, EDGES, qs)
     np.testing.assert_allclose(Q[0], CAP ** np.array(qs), rtol=1e-10)
-    assert Q[1, 2] == pytest.approx(math.sqrt(EDGES[20] * EDGES[21]))  # median of one bin: geometric midpoint
+    assert Q[1, 2] == pytest.approx(math.sqrt(EDGES[20] * EDGES[21]))
     assert EDGES[20] <= Q[1].min() and Q[1].max() <= EDGES[21]
-    assert Q[2, 4] == CAP and Q[2, 3] == CAP  # quantiles in the overflow bin report the cap
+    assert Q[2, 4] == CAP and Q[2, 3] == CAP
     assert Q[2, 0] == pytest.approx(EDGES[10] * (EDGES[11] / EDGES[10]) ** 0.1)
     rng = np.random.default_rng(1)
     Qr = D.quantiles(random_probs(rng, 200, alpha=0.2), EDGES, np.linspace(0, 1, 41))
@@ -144,16 +130,13 @@ def test_mean_length_representatives():
     assert m[0] == pytest.approx(math.sqrt(EDGES[5] * EDGES[6]))
     assert m[1] == CAP and m[2] == pytest.approx(0.5 * math.sqrt(EDGES[30] * EDGES[31]) + 0.5 * CAP)
     assert D.mean_length(P, EDGES, overflow_value=4000.0)[1] == 4000.0
-    np.testing.assert_allclose(D.mean_length(P * 3.0, EDGES), m)  # rows are renormalized
-
-
-# ----------------------------------------------------------------------------- CRPS
+    np.testing.assert_allclose(D.mean_length(P * 3.0, EDGES), m)
 
 
 def test_crps_point_prediction_is_absolute_error():
     yhat = np.array([5.0, 300.0, 3000.0, -2.0, 700.0, 100.0])
     y = np.array([10.0, 100.0, 50.0, 4000.0, 700.0, 30.0])
-    cens = np.array([0, 0, 0, 0, 0, 1])  # the flagged row is scored as y >= cap
+    cens = np.array([0, 0, 0, 0, 0, 1])
     got = D.crps(yhat, y, None, CAP, cens, reduction="none")
     np.testing.assert_allclose(got, [5.0, 200.0, 1998.0, 2047.0, 0.0, 1948.0])
     assert D.crps(yhat, y, None, CAP, cens) == pytest.approx(got.mean())
@@ -161,7 +144,7 @@ def test_crps_point_prediction_is_absolute_error():
 
 @pytest.mark.parametrize("yhat", [3.0, 57.0, 400.0, 1500.0])
 def test_crps_of_near_point_mass_matches_absolute_error(yhat):
-    """A one-bin distribution 0.2% wide is a point mass up to grid tolerance."""
+    """A very narrow distribution scores like a point prediction."""
     edges = np.array([1.0, yhat / 1.001, yhat * 1.001, CAP])
     P = np.tile([0.0, 1.0, 0.0, 0.0], (6, 1))
     y = np.array([1.0, 2.0, 80.0, 333.0, 1999.0, 2048.0])
@@ -184,8 +167,8 @@ def test_crps_matches_kernel_form_reference():
 
 def test_crps_censored_equals_integral_of_f_squared():
     P = random_probs(np.random.default_rng(3), 5)
-    a = D.crps(P, np.full(5, 3000.0), EDGES, CAP, reduction="none")  # y >= cap
-    b = D.crps(P, np.full(5, 100.0), EDGES, CAP, censored=np.ones(5), reduction="none")  # flagged
+    a = D.crps(P, np.full(5, 3000.0), EDGES, CAP, reduction="none")
+    b = D.crps(P, np.full(5, 100.0), EDGES, CAP, censored=np.ones(5), reduction="none")
     z = np.geomspace(1, CAP, 200_001)
     F = D.probs_to_cdf_on_grid(P, EDGES, z)
     ref = np.trapezoid(F**2, z, axis=1) if hasattr(np, "trapezoid") else np.trapz(F**2, z, axis=1)
@@ -200,13 +183,13 @@ def test_crps_chunking_and_input_checks():
     np.testing.assert_allclose(D.crps(P, y, EDGES, CAP, reduction="none", chunk_rows=7),
                                D.crps(P, y, EDGES, CAP, reduction="none"), rtol=1e-12)
     with pytest.raises(ValueError):
-        D.crps(P, y, EDGES, 1024.0)  # overflow bin must start at the cap
+        D.crps(P, y, EDGES, 1024.0)
     with pytest.raises(ValueError):
         D.crps(P[:, :10], y, EDGES, CAP)
 
 
 def test_crps_and_nll_prefer_the_true_distribution():
-    """Proper scoring: in expectation the generating distribution beats shifted or blurred ones."""
+    """CRPS and NLL are lowest for the true distribution."""
     rng = np.random.default_rng(5)
     n = 4000
     mus = rng.uniform(3.0, 6.5, size=n)
@@ -222,9 +205,6 @@ def test_crps_and_nll_prefer_the_true_distribution():
         assert true_nll < D.censored_nll(Q, y, EDGES, cens)
 
 
-# ----------------------------------------------------------------------------- coverage
-
-
 def test_coverage_of_calibrated_forecasts_matches_nominal():
     rng = np.random.default_rng(6)
     P = random_probs(rng, 20_000, alpha=0.3, overflow=False)
@@ -233,7 +213,6 @@ def test_coverage_of_calibrated_forecasts_matches_nominal():
     cov = D.coverage(P, y, EDGES, CAP, level=levels)
     np.testing.assert_allclose(cov, levels, atol=0.015)
     assert isinstance(D.coverage(P, y, EDGES, CAP, level=0.9), float)
-    # a forecast that is too sharp under-covers
     sharp = np.zeros_like(P)
     sharp[np.arange(len(P)), P.argmax(axis=1)] = 1.0
     assert D.coverage(sharp, y, EDGES, CAP, level=0.9) < 0.8
@@ -241,15 +220,12 @@ def test_coverage_of_calibrated_forecasts_matches_nominal():
 
 def test_coverage_censored_rule():
     P = np.zeros((2, B))
-    P[0, 30], P[0, -1] = 0.5, 0.5  # upper 95% quantile is the cap
-    P[1, 30] = 1.0  # all mass well below the cap
+    P[0, 30], P[0, -1] = 0.5, 0.5
+    P[1, 30] = 1.0
     y = np.array([5000.0, 5000.0])
     np.testing.assert_array_equal([D.coverage(P[i : i + 1], y[i : i + 1], EDGES, CAP) for i in range(2)], [1.0, 0.0])
     mid = math.sqrt(EDGES[30] * EDGES[31])
-    assert D.coverage(P[1:], [mid], EDGES, CAP, censored=[1]) == 0.0  # a flag overrides an in-range length
-
-
-# ----------------------------------------------------------------------------- censored NLL
+    assert D.coverage(P[1:], [mid], EDGES, CAP, censored=[1]) == 0.0
 
 
 def nll_loop_reference(logits, y, cens):
@@ -274,13 +250,12 @@ def test_censored_nll_matches_reference_and_numpy():
     rng = np.random.default_rng(7)
     logits = rng.normal(size=(9, B)) * 2
     y = np.array([1.0, 2.0, 57.0, 700.0, 2047.0, 2048.0, 9000.0, 300.0, 1.0])
-    cens = np.array([0, 0, 0, 0, 0, 1, 0, 1, 0], dtype=bool)  # row 6: >= cap without a flag; row 7: censored below cap
+    cens = np.array([0, 0, 0, 0, 0, 1, 0, 1, 0], dtype=bool)
     got = D.censored_nll_torch(torch.tensor(logits, dtype=torch.float32), torch.tensor(y), torch.tensor(cens), EDGES)
     ref = nll_loop_reference(logits, y, cens)
     assert got.item() == pytest.approx(ref, rel=1e-5)
     probs = torch.softmax(torch.tensor(logits), dim=-1).numpy()
     assert D.censored_nll(probs, y, EDGES, cens) == pytest.approx(ref, rel=1e-9)
-    # without flags only y >= cap is censored
     ref_nf = nll_loop_reference(logits, y, np.zeros(9, dtype=bool))
     assert D.censored_nll_torch(torch.tensor(logits), torch.tensor(y), None, EDGES).item() == pytest.approx(ref_nf, rel=1e-5)
 
@@ -290,15 +265,14 @@ def test_censored_nll_gradients():
     y = torch.tensor([100.0, 3000.0, 2048.0])
     cens = torch.tensor([False, False, True])
     loss = D.censored_nll_torch(logits, y, cens, EDGES)
-    assert loss.item() == pytest.approx(math.log(B), rel=1e-6)  # uniform prediction
+    assert loss.item() == pytest.approx(math.log(B), rel=1e-6)
     loss.backward()
     g = logits.grad
     b = int(D.bin_index([100.0], EDGES)[0])
     assert g[0, b] < 0 and torch.all(torch.cat([g[0, :b], g[0, b + 1 :]]) > 0)
-    for r in (1, 2):  # censored rows push mass into the overflow bin only
+    for r in (1, 2):
         assert g[r, -1] < 0 and torch.all(g[r, :-1] > 0)
     np.testing.assert_allclose(g.sum(dim=1).numpy(), 0.0, atol=1e-7)
-    # a censored row below the cap pushes mass to bins at or above it, and nowhere below
     logits2 = torch.zeros(1, B, requires_grad=True)
     D.censored_nll_torch(logits2, torch.tensor([300.0]), torch.tensor([True]), EDGES).backward()
     b300 = int(D.bin_index([300.0], EDGES)[0])
@@ -324,22 +298,20 @@ def test_censored_nll_half_precision_and_extreme_logits():
         D.censored_nll_torch(torch.zeros(2, 10), torch.tensor([1.0, 2.0]), None, EDGES)
 
 
-# ----------------------------------------------------------------------------- train + eval end to end
-
 N_TRAIN, N_VAL, N_PROMPTS, N_RESP = 900, 200, 60, 4
 SMALL_CAP = 256
 
 
 @pytest.fixture(scope="module")
 def dist_env(tmp_path_factory):
-    """Tiny encoder; train/val with a `censored` column; a multi-response test set (4 rows per prompt)."""
+    """Tiny encoder and small train, val and test sets."""
     root = tmp_path_factory.mktemp("dist")
     enc = build_tiny_encoder(root / "enc")
     data = root / "data"
     data.mkdir()
     df = make_fake_processed(N_TRAIN + N_VAL + N_PROMPTS, seed=3)
     df["censored"] = df["resp_len"] >= SMALL_CAP
-    df.loc[df["censored"], "resp_len"] = SMALL_CAP  # generated data stops at the cap
+    df.loc[df["censored"], "resp_len"] = SMALL_CAP
     df.iloc[:N_TRAIN].reset_index(drop=True).to_parquet(data / "train.parquet", index=False)
     df.iloc[N_TRAIN : N_TRAIN + N_VAL].reset_index(drop=True).to_parquet(data / "val.parquet", index=False)
     base = df.iloc[N_TRAIN + N_VAL :].reset_index(drop=True)
@@ -416,7 +388,6 @@ def test_eval_dist_on_trained_runs(dist_env):
     assert m.loc["db_l1", "crps"] == pytest.approx(m.loc["db_l1", "mae"])
     assert np.isnan(m.loc["db_listmle", "crps"]) and np.isfinite(m.loc["db_listmle", "kendall_tau_b"])
 
-    # tau uses per-prompt means, CRPS averages all responses
     test = dist_env["test"]
     pred = pd.read_parquet(dist_env["out"] / "db_l1" / "test.parquet")
     y_eff = np.where(test["censored"], SMALL_CAP, test["resp_len"]).astype(float)
@@ -431,7 +402,7 @@ def test_eval_dist_on_trained_runs(dist_env):
         assert (out / name).exists(), name
     tex = (out / "table_rows.tex").read_text().strip().splitlines()
     assert len(tex) == 4 and all(line.rstrip().endswith("\\\\") for line in tex[1:])
-    assert tex[3].count("--") == 4  # rank-only run: CRPS, both coverages and NLL empty
+    assert tex[3].count("--") == 4
     curve = pd.read_csv(out / "coverage_curve.csv")
     assert set(curve["run"]) == {"db_dist"} and len(curve) == len(eval_dist.DEFAULT_LEVELS)
 
@@ -441,11 +412,11 @@ def test_eval_dist_rebuilds_missing_columns_and_checks_cap(dist_env):
     shutil.copytree(dist_env["out"] / "db_l1", preds / "old_l1")
     path = preds / "old_l1" / "test.parquet"
     full = pd.read_parquet(path)
-    full.drop(columns=["prompt_hash", "censored", "pred_len"]).to_parquet(path, index=False)  # schema of older runs
+    full.drop(columns=["prompt_hash", "censored", "pred_len"]).to_parquet(path, index=False)
     out = dist_env["root"] / "eval_old"
     m = eval_dist.main(["--preds_dir", str(preds), "--runs", "old_l1", "--cap", str(SMALL_CAP),
                         "--data_dir", str(dist_env["data"]), "--out_dir", str(out)]).iloc[0]
-    assert m["kind"] == "point" and m["n_prompts"] == N_PROMPTS  # prompt_hash looked up from --data_dir
+    assert m["kind"] == "point" and m["n_prompts"] == N_PROMPTS
     ref = D.crps(full["pred_len"].to_numpy(), full["resp_len"].to_numpy(), None, SMALL_CAP, full["censored"].to_numpy())
     assert m["crps"] == pytest.approx(ref)
     assert not (out / "calibration.png").exists()

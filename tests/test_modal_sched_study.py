@@ -1,4 +1,4 @@
-"""The Modal wrapper of the scheduling experiment, run locally against a temporary directory."""
+"""Tests for the Modal wrapper of the scheduling experiment."""
 import json
 
 import numpy as np

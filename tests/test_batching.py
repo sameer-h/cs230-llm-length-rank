@@ -1,8 +1,4 @@
-"""Checks for the continuous-batching simulator.
-
-Every scheduling feature is compared with something that has a known answer: the existing
-single-server simulator, queueing formulas, or a slow step-by-step reference written here.
-"""
+"""Tests for the continuous-batching simulator."""
 import math
 
 import numpy as np
@@ -13,17 +9,9 @@ from lenrank.sim import gittins as gt
 from lenrank.sim.simulator import simulate_queue
 
 
-# --------------------------------------------------------------------------------------
-# Slow reference: integer time steps, one decision per step
-# --------------------------------------------------------------------------------------
 def reference(arr, length, n_slots, rank, preemptive, prompt=None, cost=0, charge="none",
               pick=None, commit=None, scale=1):
-    """Unit-step simulator for integer inputs. `rank(j, age, setup)`; lower runs first.
-
-    charge: what a challenger pays for the recompute its preemption would cause ("none", "own":
-    once, "queue": once per waiting request per slot). commit(j, age, setup): optional second
-    ordering of the waiting requests; its first request is also considered as a challenger.
-    """
+    """Slow step-by-step simulator for integer inputs."""
     n = len(arr)
     prompt = [0] * n if prompt is None else prompt
     age, setup = [0] * n, [cost * prompt[j] for j in range(n)]
@@ -91,7 +79,7 @@ def integer_workload(seed, n=60, horizon=150, max_len=12):
 
 
 def mixed_workload(seed, n=60, load=0.8):
-    """Mostly short requests with a few long ones, so that preemption pays even when it is charged."""
+    """Mostly short requests with a few long ones."""
     rng = np.random.default_rng(seed)
     length = np.where(rng.random(n) < 0.2, rng.integers(100, 400, n), rng.integers(1, 12, n))
     arr = np.sort(rng.integers(0, int(n * length.mean() / load), n))
@@ -99,9 +87,6 @@ def mixed_workload(seed, n=60, load=0.8):
     return arr, length, prompt
 
 
-# --------------------------------------------------------------------------------------
-# Non-preemptive single slot: same sample path as the existing simulator
-# --------------------------------------------------------------------------------------
 @pytest.mark.parametrize("kind", ["fcfs", "priority"])
 def test_single_slot_matches_existing_simulator(kind):
     rng = np.random.default_rng(0)
@@ -114,9 +99,6 @@ def test_single_slot_matches_existing_simulator(kind):
     assert res.preemptions.sum() == 0
 
 
-# --------------------------------------------------------------------------------------
-# Preemption, several slots and recompute cost: same schedule as the reference
-# --------------------------------------------------------------------------------------
 @pytest.mark.parametrize("n_slots", [1, 3])
 @pytest.mark.parametrize("seed", [0, 1, 2])
 def test_srpt_matches_reference(n_slots, seed):
@@ -139,7 +121,6 @@ def test_recompute_cost_matches_reference(charge, n_slots):
     np.testing.assert_allclose(res.completion, want)
     np.testing.assert_array_equal(res.preemptions, want_pre)
     assert want_pre.sum() > 0
-    # every unit of slot time is either first-pass work or recomputation
     first_pass = float(np.sum(length + prompt))
     assert res.busy_time == pytest.approx(first_pass + res.recompute_time)
     assert res.recompute_time > 0
@@ -152,9 +133,6 @@ def test_no_preemption_means_no_recompute():
     assert np.all(res.completion >= arr + length + 0.5 * prompt - 1e-9)
 
 
-# --------------------------------------------------------------------------------------
-# Queueing formulas
-# --------------------------------------------------------------------------------------
 def erlang_c_wait(lam, mu, c):
     a = lam / mu
     rho = a / c
@@ -175,7 +153,7 @@ def test_fcfs_several_slots_matches_erlang_c():
 
 
 def _mm1_response(lam, kind, grid=200_000, top=40.0):
-    """Mean response time of preemptive-shortest-job-first or SRPT for Exp(1) sizes."""
+    """Theoretical mean response time for PSJF or SRPT with Exp(1) sizes."""
     x = np.linspace(0, top, grid + 1)[1:]
     dx = x[0]
     f = np.exp(-x)
@@ -200,9 +178,6 @@ def test_preemptive_single_slot_matches_formula(kind):
     assert got == pytest.approx(_mm1_response(lam, kind), rel=0.03)
 
 
-# --------------------------------------------------------------------------------------
-# Gittins rank
-# --------------------------------------------------------------------------------------
 def brute_rank(p, x, age, setup=0.0):
     alive = [k for k in range(len(x)) if x[k] > age]
     tail = sum(p[k] for k in alive)
@@ -227,12 +202,11 @@ def test_gittins_point_mass_is_remaining_size():
 def test_gittins_mean_left():
     table = gt.GittinsTable(np.array([[0.5, 0.25, 0.25]]), np.array([2.0, 4.0, 8.0]), floor=0.0)
     assert table.mean_left(0, 0.0) == pytest.approx(4.0)
-    assert table.mean_left(0, 3.0) == pytest.approx(3.0)  # 4 or 8, equally likely
+    assert table.mean_left(0, 3.0) == pytest.approx(3.0)
     assert table.mean_left(0, 8.0) == 0.0
 
 
 def test_gittins_two_point_value():
-    # half the jobs end at 1, half at 10: stopping at 1 costs 1 for a 1/2 chance
     table = gt.GittinsTable(np.array([[0.5, 0.5]]), np.array([1.0, 10.0]), floor=0.0)
     assert table.rank(0, 0.0) == pytest.approx(2.0)
     assert table.rank(0, 1.0) == pytest.approx(9.0)
@@ -289,7 +263,6 @@ def test_gittins_schedule_matches_reference(n_slots, cost, charge):
     probs = rng.dirichlet(np.full(5, 0.6), size=7)
     which = rng.integers(0, 7, len(arr))
     table = gt.GittinsTable(probs, x, floor=0.0)
-    # the table's own rank, so that requests with equal ranks tie the same way in both
     rank = lambda j, age, setup: table.rank(which[j], age, setup)
     commit = lambda j, age, setup: table.mean_left(which[j], age) + setup
     want, want_pre = reference(arr, length, n_slots, rank, True, prompt=prompt, cost=cost, charge=charge,
@@ -323,18 +296,13 @@ def test_lognormal_bin_probabilities_follow_the_lognormal_cdf():
     assert p.shape == (3, 64) and np.all(p >= 0) and p.sum(axis=1) == pytest.approx(1.0)
     for i in range(3):
         cdf = lognorm.cdf(edges, s=sigma[i], scale=np.exp(mu[i]))
-        assert p[i, 5:63] == pytest.approx(np.diff(cdf)[5:], abs=1e-12)  # inner bins: the CDF between their edges
-        assert p[i, 63] == pytest.approx(1 - cdf[-1], abs=1e-12)  # the last bin holds everything past the cap
-        assert p[i, 0] == pytest.approx(cdf[1], abs=1e-12)  # and the first everything below its upper edge
-    # log-spaced bins are equally wide in log length, so the fullest one holds the median exp(mu)
+        assert p[i, 5:63] == pytest.approx(np.diff(cdf)[5:], abs=1e-12)
+        assert p[i, 63] == pytest.approx(1 - cdf[-1], abs=1e-12)
+        assert p[i, 0] == pytest.approx(cdf[1], abs=1e-12)
     assert p[2, 63] > 0.9 and p[0].argmax() == np.searchsorted(edges, np.exp(5.0), side="right") - 1
 
 
-# --------------------------------------------------------------------------------------
-# Fairness deadline
-# --------------------------------------------------------------------------------------
 def _starving_workload(gap, long=50.0):
-    # one long job, then a steady stream of short jobs that takes the slot every time
     arr = np.array([0.0] + [0.5 + gap * i for i in range(400)])
     length = np.array([long] + [1.0] * 400)
     return arr, length
@@ -346,7 +314,6 @@ def test_deadline_rescues_a_starved_job():
     deadline = arr + 3.0 * length
     fair = bt.simulate(arr, length, bt.Deadline(bt.Remaining(length), deadline, p90=length))
     assert plain.completion[0] > 400
-    # it must start by the time its remaining work just fits, and is never preempted after
     assert fair.completion[0] <= deadline[0] + 1.0 + 1e-9
     assert fair.completion[0] < plain.completion[0]
 
@@ -355,8 +322,6 @@ def test_deadline_protection_ends_at_the_predicted_p90():
     arr, length = _starving_workload(1.05)
     deadline = arr + 3.0 * length
     trusted = bt.simulate(arr, length, bt.Deadline(bt.Remaining(length), deadline, p90=length))
-    # the long request claims to need 10 units: once urgent it is protected for what is left of
-    # those 10, then it is an ordinary request again and the short ones preempt it
     p90 = length.copy()
     p90[0] = 10.0
     res = bt.simulate(arr, length, bt.Deadline(bt.Remaining(length), deadline, p90=p90))
@@ -373,17 +338,13 @@ def test_far_deadlines_change_nothing():
     np.testing.assert_allclose(res.completion, base.completion)
 
 
-# --------------------------------------------------------------------------------------
-# Baselines from prior work
-# --------------------------------------------------------------------------------------
 def test_starvation_guard_promotes_a_waiting_job():
-    arr, length = _starving_workload(1.0, long=12.0)  # the short jobs leave no gap
+    arr, length = _starving_workload(1.0, long=12.0)
     score = length.copy()
     plain = bt.simulate(arr, length, bt.Static(score, preemptive=True))
     guard = bt.StarvationGuard(bt.Static(score, preemptive=True), starve_after=20.0, quantum=10.0)
     res = bt.simulate(arr, length, guard)
     assert plain.completion[0] > 400
-    # runs 0.5, waits 20, is promoted for 10 units, waits 20 more, then needs 1.5 to finish
     assert res.completion[0] == pytest.approx(52.0)
     assert res.preemptions[0] == 2
 

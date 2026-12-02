@@ -1,4 +1,4 @@
-"""End-to-end checks of the scheduling experiment on small synthetic prediction files."""
+"""Tests for the scheduling experiment on small fake predictions."""
 import json
 
 import numpy as np
@@ -12,7 +12,7 @@ CAP, N_BINS = 2048, 64
 
 
 def write_runs(root, n_prompts=40, k=20, seed=0):
-    """One fake run per head, all scored on the same rows. Predictions are noisy but informative."""
+    """One fake run per head, all on the same rows."""
     rng = np.random.default_rng(seed)
     edges = distmod.make_log_bins(CAP, N_BINS)
     center = rng.uniform(2.0, 6.5, n_prompts)
@@ -44,7 +44,6 @@ def write_runs(root, n_prompts=40, k=20, seed=0):
             run = root / f"{head}-1x-s{s}"
             run.mkdir(parents=True)
             frame.to_parquet(run / "test.parquet", index=False)
-            # as lenrank.train writes it: only the distribution head records its bin count
             (run / "meta.json").write_text(json.dumps({"loss": head, "cap": CAP, "n_bins": N_BINS if head == "dist" else None,
                                                        "args": {"cap": CAP, "n_bins": N_BINS}}))
             if head == "dist":
@@ -154,7 +153,6 @@ def test_analyze_writes_summary_and_paired_tables(study, tmp_path):
     summary, paired = out["summary"], out["paired"]
     for name in ("summary.csv", "paired.csv", "summary.md", "rows.csv"):
         assert (tmp_path / "analysis" / name).is_file()
-    # the tuned baselines are reported once per cell under their family name
     assert {"tie", "ltr"} <= set(summary["policy"]) and not summary["policy"].str.startswith("tie_tau").any()
     cell = summary[(summary["rho"] == 0.9) & (summary["n_slots"] == 1)].set_index("policy")
     best_tie = rows[(rows["rho"] == 0.9) & (rows["n_slots"] == 1) & rows["policy"].str.startswith("tie_tau")]
@@ -163,7 +161,6 @@ def test_analyze_writes_summary_and_paired_tables(study, tmp_path):
     assert cell.loc["fcfs", "worst_decile_slowdown"] == pytest.approx(
         max(cell.loc["fcfs", f"slow_d{d}"] for d in range(10)))
     assert cell.loc["fcfs", "n_workloads"] == 4
-    # paired differences are against L1 ordering on the same workloads
     p = paired[(paired["rho"] == 0.9) & (paired["n_slots"] == 1)].set_index("policy")
     assert "l1" not in p.index
     direct = (rows[(rows["rho"] == 0.9) & (rows["n_slots"] == 1)]
@@ -177,10 +174,9 @@ def test_lognormal_predictions_become_a_gittins_table(study):
     root, request, _, rows = study
     pred = ss.load_predictors(root, request["runs"], 0)["pred"]["lognormal_1x"]
     frame = pd.read_parquet(root / "lognormal-1x-s0" / "test.parquet")
-    assert pred["head"] == "lognormal" and pred["table"].tail.shape == (40, N_BINS)  # 63 support points + 1
+    assert pred["head"] == "lognormal" and pred["table"].tail.shape == (40, N_BINS)
     assert pred["table"].tail[:, 0] == pytest.approx(1.0)
     assert pred["mean"] == pytest.approx(np.clip(frame["pred_mean"], 1, CAP))
     assert pred["q90"] == pytest.approx(np.clip(frame["pred_q90"], 1, CAP))
-    # an informative predictor: it beats first-come-first-served on mean latency
     lat = rows.groupby("policy")["mean_latency"].mean()
     assert lat["gittins_lognormal_1x"] < lat["fcfs"]
