@@ -58,7 +58,10 @@ TRAINING = {"encoder": "distilbert-base-uncased", "encoder_revision": "12040acca
             "pooling": "mean", "dropout": 0.1, "max_len": 512, "batch_size": 32, "learning_rate": 3e-5,
             "weight_decay": 0.01, "warmup_frac": 0.06, "grad_clip": 1.0, "precision": "auto", "cap": 2048, "n_bins": 64}
 REQUEST_KEYS = {"action", "study", "heads", "arms", "seeds", "epochs", "patience", "max_train", "arms_name", "include",
-                "wait_hours"}
+                "wait_hours", "overrides"}
+# Training settings a study may change for an ablation, with the range each must stay in.
+OVERRIDES = {"dropout": (0.0, 0.95), "encoder_dropout": (0.0, 0.95), "learning_rate": (1e-7, 1e-2),
+             "weight_decay": (0.0, 1.0)}
 WAIT_POLL_S = 60.0
 
 
@@ -84,7 +87,7 @@ def load_request(path: str | Path) -> dict:
     and wait_hours (how long to wait for the arms directory if it is still being built).
     """
     request = {"action": "launch", "max_train": None, "arms_name": "qwen_arms_v1", "include": [], "wait_hours": 0,
-               **json.loads(Path(path).read_text())}
+               "overrides": {}, **json.loads(Path(path).read_text())}
     missing, extra = REQUEST_KEYS - set(request), set(request) - REQUEST_KEYS
     if missing or extra:
         raise ValueError(f"request keys differ: missing={sorted(missing)}, extra={sorted(extra)}")
@@ -115,7 +118,12 @@ def build_specs(request: dict) -> list[dict]:
         raise ValueError("epochs and patience must be positive integers")
     if max_train is not None and (not isinstance(max_train, int) or max_train < 1):
         raise ValueError("max_train must be a positive integer or null")
-    return [{**TRAINING, "head": head, "arm": arm, "seed": seed, "epochs": epochs, "patience": patience,
+    overrides = dict(request.get("overrides") or {})
+    for key, value in overrides.items():
+        low, high = OVERRIDES.get(key, (1.0, 0.0))
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not low <= value <= high:
+            raise ValueError(f"overrides may set {sorted(OVERRIDES)} within their ranges, got {key}={value!r}")
+    return [{**TRAINING, **overrides, "head": head, "arm": arm, "seed": seed, "epochs": epochs, "patience": patience,
              "max_train": max_train, "run_id": f"{head}-{arm.removeprefix('arm_')}-s{seed}"}
             for head in heads for arm in arms for seed in seeds]
 
@@ -132,6 +140,8 @@ def train_argv(spec: dict, data_dir: str | Path, out_dir: str | Path) -> list[st
             "--run_name", spec["run_id"], "--out_dir", str(out_dir), "--no_progress"]
     if spec["max_train"] is not None:
         argv += ["--max_train", str(spec["max_train"])]
+    if spec.get("encoder_dropout") is not None:
+        argv += ["--encoder_dropout", str(spec["encoder_dropout"])]
     if spec["head"] == "dist":
         argv.append("--save_model")  # the scheduling experiments reuse the distribution head
     return argv
