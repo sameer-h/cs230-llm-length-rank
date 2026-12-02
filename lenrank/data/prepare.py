@@ -1,38 +1,5 @@
 """Build the processed prompt -> response-length dataset from LMSYS-Chat-1M.
 
-Source: LMSYS-Chat-1M (Zheng et al., "LMSYS-Chat-1M: A Large-Scale Real-World LLM
-Conversation Dataset", ICLR 2024), Hugging Face id `lmsys/lmsys-chat-1m` (gated: accept the
-license on the Hub and run `huggingface-cli login` first). One row per conversation; we keep
-the first exchange only: the first user message is the prompt and the first assistant reply
-defines the label `resp_len`, its length in tokens of a fixed label tokenizer (default
-`gpt2`, the GPT-2 byte-level BPE of Radford et al. 2019).
-
-Pipeline (one parquet file at a time, so peak memory stays well below 16 GB):
-
-1. Read only the needed columns in record batches and extract the first two messages with
-   vectorized pyarrow kernels (`list_element`, `struct_field`).
-2. Apply the filter funnel below; every step is counted and reported.
-3. Count tokens of prompt and reply in batches with the fast (Rust) tokenizer, without
-   special tokens and without truncation.
-4. Hash the normalized prompt, record repeated (prompt_hash, model) groups in
-   `duplicates.parquet`, keep the first row per group, and split by prompt hash.
-
-Filter funnel (in order):
-
-    raw                         rows read from the source files
-    first_turn_user_assistant   >= 2 messages, message 0 has role "user", message 1 "assistant"
-    english                     language == "English" (the dataset's language tag)
-    nonempty                    prompt and reply are non-empty after stripping whitespace
-    not_error                   reply does not match any pattern in ERROR_PATTERNS
-    resp_len_ge_1               reply has >= 1 label-tokenizer token
-    dedup_prompt_model          first row per (prompt_hash, model)
-
-Split rule: bucket = int(prompt_hash[:8], 16) % 10000; with fractions (0.8, 0.1, 0.1) a row
-goes to train if bucket < 8000, val if bucket < 9000, else test. All copies of a prompt land
-in the same split for every model, so common prompts (greetings, test messages) cannot leak
-from train into evaluation.
-
-CLI:
     python -m lenrank.data.prepare --source parquet --input_glob "raw/*.parquet" \
         --out_dir data/processed --label_tokenizer gpt2 --split_fracs 0.8 0.1 0.1
     python -m lenrank.data.prepare --source hf --out_dir data/processed
@@ -80,25 +47,13 @@ DUPLICATES_SCHEMA = pa.schema(
 SPLITS = ("train", "val", "test")
 SPLIT_MODULUS = 10_000
 
-# Replies that are serving-stack messages rather than model output. The strings come from
-# the FastChat serving code used to collect LMSYS-Chat-1M (lm-sys/FastChat,
-# fastchat/constants.py and fastchat/serve/gradio_web_server.py). Patterns use RE2 syntax
-# (pyarrow `match_substring_regex`) and are case-sensitive because the server messages are
-# fixed upper-case strings. A reply that ends with an error code after partial output is
-# also dropped: its length is cut short by the failure, not chosen by the model.
 ERROR_PATTERNS: dict[str, str] = {
-    # "**NETWORK ERROR DUE TO HIGH TRAFFIC. PLEASE REGENERATE OR REFRESH THIS PAGE.**",
-    # with or without markdown asterisks and an "(error_code: N)" suffix.
     "network_error": r"NETWORK ERROR DUE TO HIGH TRAFFIC",
-    # "(error_code: 50001)", "(error_code: 4)", also appended after partial output.
     "error_code": r"\(error_code:\s*\d+",
-    # "$MODERATION$ YOUR INPUT VIOLATES OUR CONTENT MODERATION GUIDELINES."
     "moderation": r"\$MODERATION\$|YOUR INPUT VIOLATES OUR CONTENT MODERATION GUIDELINES",
     "conversation_limit": r"YOU HAVE REACHED THE CONVERSATION LENGTH LIMIT",
     "inactive_session": r"THIS SESSION HAS BEEN INACTIVE FOR TOO LONG",
-    # API-backed models: "**API REQUEST ERROR** Reason: ..."
     "api_error": r"^\W*API REQUEST ERROR",
-    # Streaming cursor glyph left at the end of an interrupted stream.
     "stream_cursor": r"\x{258C}\s*$",
 }
 
@@ -112,9 +67,6 @@ FUNNEL_DESCRIPTIONS: dict[str, str] = {
     "dedup_prompt_model": "first row per (prompt_hash, model)",
 }
 FILTER_STEPS = list(FUNNEL_DESCRIPTIONS)[:-1]
-
-
-# ----------------------------------------------------------------------------- hashing / splits
 
 
 def normalize_prompt(text: str) -> str:
@@ -136,24 +88,17 @@ def split_thresholds(split_fracs: Sequence[float]) -> np.ndarray:
 
 
 def hash_buckets(hashes: Sequence[str]) -> np.ndarray:
-    """bucket = int(hash[:8], 16) % SPLIT_MODULUS for each hex hash."""
+    """Map each prompt hash to a bucket number."""
     return np.fromiter((int(h[:8], 16) % SPLIT_MODULUS for h in hashes), dtype=np.int64, count=len(hashes))
 
 
 def assign_splits(hashes: Sequence[str], split_fracs: Sequence[float] = (0.8, 0.1, 0.1)) -> np.ndarray:
-    """Split index per hash: 0 = train, 1 = val, 2 = test (deterministic, by prompt hash)."""
+    """Assign each prompt hash to train, val or test."""
     return np.searchsorted(split_thresholds(split_fracs), hash_buckets(hashes), side="right")
 
 
-# ----------------------------------------------------------------------------- tokenization
-
-
 class TokenCounter:
-    """Counts label-tokenizer tokens per text (no special tokens, no truncation).
-
-    Accepts a Hub id (e.g. `gpt2`) or a local directory. Fast tokenizers are called through
-    their Rust backend with batch encoding; a slow tokenizer falls back to the Python API.
-    """
+    """Counts label-tokenizer tokens per text (no special tokens, no truncation)."""
 
     def __init__(self, name_or_path: str):
         from transformers import AutoTokenizer
@@ -165,7 +110,6 @@ class TokenCounter:
         if backend is not None:
             from tokenizers import Tokenizer
 
-            # Private copy so disabling truncation/padding cannot affect other users.
             self._backend = Tokenizer.from_str(backend.to_str())
             self._backend.no_truncation()
             self._backend.no_padding()
@@ -178,8 +122,6 @@ class TokenCounter:
             if self._backend is not None:
                 lens = [len(e) for e in self._encode(chunk, add_special_tokens=False)]
             else:
-                # Long inputs are expected here; only lengths are used, so the
-                # "sequence length is longer than the maximum" warning is silenced.
                 with warnings.catch_warnings():
                     warnings.simplefilter("ignore")
                     ids = self._tok(
@@ -189,9 +131,6 @@ class TokenCounter:
                 lens = [len(x) for x in ids]
             out[start : start + len(chunk)] = lens
         return out
-
-
-# ----------------------------------------------------------------------------- extraction
 
 
 def _bool(arr) -> pa.ChunkedArray | pa.Array:
@@ -215,15 +154,11 @@ def error_mask(replies) -> tuple[np.ndarray, dict[str, int]]:
 
 
 def extract_first_exchange(table: pa.Table) -> tuple[pa.Table, dict[str, int], dict[str, int]]:
-    """Apply the text filters to raw rows and return the surviving first exchanges.
-
-    Returns (table with conversation_id, model, prompt, reply; funnel counts for the steps
-    raw..not_error; per-pattern error hit counts).
-    """
+    """Apply the text filters to raw rows and return the surviving first exchanges."""
     counts = {"raw": table.num_rows}
     conv = table["conversation"]
     has_two = pc.greater_equal(pc.fill_null(pc.list_value_length(conv), 0), 2)
-    table = table.filter(has_two)  # list_element would fail on shorter lists
+    table = table.filter(has_two)
     first = pc.list_element(table["conversation"], 0)
     second = pc.list_element(table["conversation"], 1)
     ex = pa.table(
@@ -262,11 +197,7 @@ def process_file(
     read_rows: int = 50_000,
     max_rows: int | None = None,
 ) -> tuple[pa.Table, dict[str, int], dict[str, int]]:
-    """Filter, tokenize and hash one raw parquet file.
-
-    Returns (rows with conversation_id, model, prompt, prompt_hash, prompt_len, resp_len;
-    funnel counts raw..resp_len_ge_1; error-pattern hit counts). `max_rows` caps raw rows read.
-    """
+    """Filter, tokenize and hash one raw parquet file."""
     counts = dict.fromkeys(FILTER_STEPS, 0)
     hits = dict.fromkeys(ERROR_PATTERNS, 0)
     parts: list[pa.Table] = []
@@ -306,9 +237,6 @@ def process_file(
             break
     table = pa.concat_tables(parts) if parts else PROCESSED_SCHEMA.empty_table()
     return table, counts, hits
-
-
-# ----------------------------------------------------------------------------- driver
 
 
 def resolve_input_files(source: str, input_glob: str | None, hf_local_dir: str | None = None) -> list[str]:
@@ -378,7 +306,6 @@ def prepare(
     table = pa.concat_tables(parts) if parts else PROCESSED_SCHEMA.empty_table()
     df = table.to_pandas()
 
-    # Repeated (prompt_hash, model) groups before dedup: resampling noise for the noise ceiling.
     group_size = df.groupby(["prompt_hash", "model"], sort=False)["resp_len"].transform("size").to_numpy()
     dups = df.loc[group_size >= 2, list(DUPLICATES_SCHEMA.names)].sort_values(["model", "prompt_hash"], kind="stable")
     pq.write_table(pa.Table.from_pandas(dups, schema=DUPLICATES_SCHEMA, preserve_index=False), out / "duplicates.parquet")

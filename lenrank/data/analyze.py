@@ -1,39 +1,5 @@
 """Descriptive analysis of the processed LMSYS-Chat-1M response-length data.
 
-Inputs are the files written by `lenrank.data.prepare` (train/val/test splits,
-duplicates.parquet, prep_stats.json); the dataset is LMSYS-Chat-1M (Zheng et al., ICLR 2024).
-Outputs, all small:
-
-* per_model_summary.csv   length statistics per answering model, cap (censoring) diagnostics,
-                          Spearman correlation between prompt and reply length.
-* length_hist.{pdf,png}   reply-length distributions (log x-axis) for the top_k models.
-* noise_ceiling.{json,csv} agreement between two replies of the same model to the same prompt.
-* cross_model_corr.csv    agreement of reply lengths across models on shared prompts.
-* data_summary.json       split totals plus the filter funnel from prep_stats.json.
-
-Two analyses test modeling assumptions:
-
-Noise ceiling. A prompt-only predictor cannot beat the randomness of sampling: the same
-prompt sent twice to the same model yields replies of different lengths. For every
-(prompt_hash, model) group with >= 2 replies we draw ONE random pair (seeded), so pairs are
-independent across groups, and measure how well reply A ranks reply B (Kendall tau-b,
-Spearman, weighted pairwise accuracy). We also estimate the intraclass correlation ICC(1)
-of log(1 + length) (Shrout and Fleiss, 1979) from the same pairs. Under a Gaussian
-random-effects model, log L = mu(prompt, model) + noise, the best possible predictor mu
-reaches Pearson correlation sqrt(ICC) with a fresh reply, i.e. Kendall tau
-(2 / pi) * arcsin(sqrt(ICC)) (Greiner's relation for bivariate normals; Kendall, 1948).
-Confidence intervals are percentile bootstraps over groups with a fresh pair per group in
-every replicate. Repeated prompts skew short and generic, so the median prompt length of
-the groups is reported next to the model-wide median.
-
-Cap detection. Many serving setups cap max-new-tokens; capped replies pile up at one length
-and their labels are censored. Besides the share of rows at the modal / maximal length we
-flag a cap when one log-length bin in the upper half of a model's distribution holds far
-more rows than bins a little further away on both sides (see `detect_cap`). The bin test also
-catches caps that are smeared over a few lengths because the label tokenizer differs from
-the model's own tokenizer.
-
-CLI:
     python -m lenrank.data.analyze --data_dir data/processed --out_dir results/analysis --top_k 6
 """
 from __future__ import annotations
@@ -53,15 +19,13 @@ import pandas as pd
 SPLITS = ("train", "val", "test")
 POOLED = "pooled"
 
-# Cap detector settings (see `detect_cap`).
 CAP_MIN_ROWS = 100
-CAP_BIN_WIDTH = 0.1  # width of a bin in ln(resp_len), about 10% in length
-CAP_NEIGHBOR_OFFSETS = (2, 3, 4)  # bins on each side that form the local baseline
-CAP_MIN_RATIO = 3.0  # peak count / (baseline + 1) needed to flag a cap
-CAP_MIN_SHARE = 0.02  # peak bin must hold at least this share of the model's rows ...
-CAP_MIN_COUNT = 20  # ... and at least this many rows
+CAP_BIN_WIDTH = 0.1
+CAP_NEIGHBOR_OFFSETS = (2, 3, 4)
+CAP_MIN_RATIO = 3.0
+CAP_MIN_SHARE = 0.02
+CAP_MIN_COUNT = 20
 
-# Figure style: small multiples sized for ~0.45 of a LaTeX text width.
 INK = "#0b0b0b"
 INK_MUTED = "#52514e"
 SERIES = "#2a78d6"
@@ -86,9 +50,6 @@ _RC = {
 }
 
 
-# ----------------------------------------------------------------------------- metrics
-
-
 def _kendall_tau_b(lengths: np.ndarray, scores: np.ndarray) -> float:
     from scipy.stats import kendalltau
 
@@ -102,14 +63,7 @@ def _spearman(lengths: np.ndarray, scores: np.ndarray) -> float:
 
 
 def _weighted_pairwise_accuracy(lengths: np.ndarray, scores: np.ndarray) -> float:
-    """Pairwise ordering accuracy weighted by |L_i - L_j|; tied scores count 0.5. O(n log n).
-
-    Let C, D, T be the total weight of concordant, discordant and score-tied pairs and
-    W = C + D + T = sum_{i<j} |L_i - L_j|. The accuracy is (C + T / 2) / W = 1/2 + (C - D) / (2 W).
-    Because sign(s_i - s_j) * |L_i - L_j| * sign(L_i - L_j) = sign(s_i - s_j) * (L_i - L_j),
-    C - D = sum_i L_i * (#{j: s_j < s_i} - #{j: s_j > s_i}), which needs only score ranks.
-    W follows from the sorted lengths: sum_k L_(k) * (2k - n + 1) with 0-based k.
-    """
+    """Pairwise ordering accuracy weighted by |L_i - L_j|; tied scores count 0.5."""
     L = np.asarray(lengths, dtype=np.float64)
     s = np.asarray(scores, dtype=np.float64)
     n = L.size
@@ -122,7 +76,7 @@ def _weighted_pairwise_accuracy(lengths: np.ndarray, scores: np.ndarray) -> floa
 
 
 def _metric_functions() -> tuple[dict[str, Callable], str]:
-    """Use lenrank.metrics when it is importable, otherwise the private fallbacks above."""
+    """Use lenrank.metrics if available, else the local fallbacks."""
     try:
         m = importlib.import_module("lenrank.metrics")
         fns = {
@@ -131,7 +85,7 @@ def _metric_functions() -> tuple[dict[str, Callable], str]:
             "weighted_pairwise_accuracy": m.weighted_pairwise_accuracy,
         }
         return fns, "lenrank.metrics"
-    except Exception:  # missing or incomplete module
+    except Exception:
         fns = {
             "kendall_tau_b": _kendall_tau_b,
             "spearman": _spearman,
@@ -153,9 +107,6 @@ def _rank_corr(fn: Callable, x: np.ndarray, y: np.ndarray) -> float:
         return float(fn(x, y))
 
 
-# ----------------------------------------------------------------------------- loading
-
-
 def load_processed(data_dir: str | Path, columns: tuple[str, ...] = ("model", "prompt_hash", "prompt_len", "resp_len")) -> pd.DataFrame:
     """Concatenate the processed splits (without prompt text) and add a `split` column."""
     frames = []
@@ -170,21 +121,8 @@ def load_processed(data_dir: str | Path, columns: tuple[str, ...] = ("model", "p
     return df
 
 
-# ----------------------------------------------------------------------------- per-model summary
-
-
 def detect_cap(lengths: np.ndarray) -> dict:
-    """Flag a max-length cap: a narrow pile-up of replies in the upper half of the distribution.
-
-    Lengths are binned in ln(length) with width CAP_BIN_WIDTH. For each bin above the median
-    the baseline is the mean count of the bins CAP_NEIGHBOR_OFFSETS away on both sides (bins
-    beyond the maximum count as 0, which is exactly what censoring produces). A cap is flagged
-    when the best bin holds >= max(CAP_MIN_COUNT, CAP_MIN_SHARE * n) rows and
-    count / (baseline + 1) >= CAP_MIN_RATIO. A smooth (e.g. log-normal) tail gives ratios
-    near 1. Returns cap_suspect, cap_len_est (most frequent length in the peak bin),
-    cap_peak_ratio, and cap_excess_share = (count - baseline) / n, an estimate of the share of
-    replies piled up by the cap.
-    """
+    """Check whether a model's replies pile up at a max length."""
     out = {"cap_suspect": False, "cap_len_est": np.nan, "cap_peak_ratio": np.nan, "cap_excess_share": np.nan}
     L = np.asarray(lengths, dtype=np.int64)
     n = L.size
@@ -215,7 +153,7 @@ def detect_cap(lengths: np.ndarray) -> dict:
 
 
 def summarize_models(df: pd.DataFrame, spearman_fn: Callable | None = None) -> pd.DataFrame:
-    """One row per model: split counts, length quantiles, cap diagnostics, Spearman(prompt_len, resp_len)."""
+    """Length statistics, one row per model."""
     spearman_fn = spearman_fn or _spearman
     split_counts = pd.crosstab(df["model"], df["split"]).reindex(columns=list(SPLITS), fill_value=0)
     rows = []
@@ -249,9 +187,6 @@ def summarize_models(df: pd.DataFrame, spearman_fn: Callable | None = None) -> p
     return out
 
 
-# ----------------------------------------------------------------------------- figure
-
-
 def _log_axis(ax) -> None:
     from matplotlib.ticker import FuncFormatter, LogLocator, NullFormatter
 
@@ -263,12 +198,7 @@ def _log_axis(ax) -> None:
 
 
 def plot_length_hist(df: pd.DataFrame, models: list[str], summary: pd.DataFrame, out_base: str | Path) -> list[Path]:
-    """Small multiples of reply-length densities on a shared log x-axis; saves .pdf and .png.
-
-    Bins are integer-aligned and log-spaced; heights are the share of a model's replies per
-    unit of log10 length, each panel on its own y-scale. The dashed line marks the median.
-    A detected cap is noted next to the row count. No title: the caption describes the figure.
-    """
+    """Small multiples of reply-length densities on a shared log x-axis; saves .pdf and .png."""
     import matplotlib as mpl
     from matplotlib.figure import Figure
 
@@ -290,7 +220,7 @@ def plot_length_hist(df: pd.DataFrame, models: list[str], summary: pd.DataFrame,
             ax.stairs(dens, edges, color=SERIES, linewidth=0.8)
             if L.size:
                 ax.axvline(np.median(L), color=INK_MUTED, linewidth=0.6, linestyle=(0, (2, 2)))
-            ax.set_ylim(0, max(dens.max(), 1e-12) * 1.6)  # headroom keeps labels clear of the bars
+            ax.set_ylim(0, max(dens.max(), 1e-12) * 1.6)
             ax.set_yticks([])
             for side in ("left", "right", "top"):
                 ax.spines[side].set_visible(False)
@@ -314,18 +244,10 @@ def plot_length_hist(df: pd.DataFrame, models: list[str], summary: pd.DataFrame,
     return paths
 
 
-# ----------------------------------------------------------------------------- noise ceiling
-
-
 def draw_pairs(
     order: np.ndarray, starts: np.ndarray, sizes: np.ndarray, groups: np.ndarray, rng: np.random.Generator
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Draw one random ordered pair of distinct rows from each group in `groups`.
-
-    Rows of group g are order[starts[g] : starts[g] + sizes[g]] (sizes >= 2). Every ordered
-    pair of distinct rows is equally likely, so which reply plays "A" is random. Returns
-    the row indices (a, b).
-    """
+    """Draw one random ordered pair of distinct rows from each group in `groups`."""
     s = sizes[groups]
     st = starts[groups]
     i = np.floor(rng.random(groups.size) * s).astype(np.int64)
@@ -335,10 +257,7 @@ def draw_pairs(
 
 
 def icc_from_pairs(x: np.ndarray, y: np.ndarray) -> float:
-    """One-way random-effects ICC(1) for groups of size 2 (Shrout and Fleiss, 1979).
-
-    MSB = 2 * var(pair means) (ddof 1), MSW = sum((x - y)^2) / (2 G); ICC = (MSB - MSW) / (MSB + MSW).
-    """
+    """One-way random-effects ICC(1) for groups of size 2 (Shrout and Fleiss, 1979)."""
     G = x.size
     if G < 3:
         return float("nan")
@@ -422,10 +341,7 @@ NOISE_DEFINITIONS = {
 def noise_ceiling(
     dups: pd.DataFrame, df: pd.DataFrame, fns: dict[str, Callable], min_groups: int = 50, n_boot: int = 200, seed: int = 0
 ) -> tuple[pd.DataFrame, dict[str, int]]:
-    """Noise-ceiling rows for every model with >= min_groups repeated-prompt groups, plus pooled.
-
-    Returns (rows, {skipped model: n_groups}).
-    """
+    """Noise-ceiling rows for every model with >= min_groups repeated-prompt groups, plus pooled."""
     cols = ["scope", "model", "n_groups", "n_rows"]
     if dups.empty:
         return pd.DataFrame(columns=cols), {}
@@ -440,9 +356,6 @@ def noise_ceiling(
         rows.append(_ceiling_row("model", str(model), frame, plen, fns, n_boot, seed))
     rows.append(_ceiling_row("pooled", POOLED, dups, df["prompt_len"].to_numpy(), fns, n_boot, seed))
     return pd.DataFrame(rows), skipped
-
-
-# ----------------------------------------------------------------------------- cross-model
 
 
 def cross_model_corr(df: pd.DataFrame, models: list[str], spearman_fn: Callable, min_shared: int = 30) -> pd.DataFrame:
@@ -466,9 +379,6 @@ def cross_model_corr(df: pd.DataFrame, models: list[str], spearman_fn: Callable,
             }
         )
     return pd.DataFrame(rows, columns=["model_a", "model_b", "n_shared", "spearman", "median_prompt_len_shared"])
-
-
-# ----------------------------------------------------------------------------- summary + driver
 
 
 def _split_stats(frame: pd.DataFrame) -> dict:

@@ -1,10 +1,4 @@
-"""Prompt dataset, dynamic-padding collator and batch sampler for the length ranker.
-
-Prompts are tokenized once up front with the fast (Rust) tokenizer and stored as a single
-flat int32 array plus start/end offsets, which keeps memory small on 100k+ prompts and makes
-batch assembly a cheap NumPy copy. Batches are padded only to the longest prompt in the
-batch (dynamic padding), so short prompts stay cheap even with max_len=512.
-"""
+"""Prompt dataset, dynamic-padding collator and batch sampler for the length ranker."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -18,11 +12,6 @@ from torch.utils.data import Dataset, Sampler
 SPLITS = ("train", "val", "test")
 
 
-# --------------------------------------------------------------------------------------
-# Loading and deterministic subsampling
-# --------------------------------------------------------------------------------------
-
-
 def load_split(data_dir: str | Path, split: str, models: Sequence[str] | None = None) -> pd.DataFrame:
     """Read `<data_dir>/<split>.parquet`, keep the requested models, reset to a RangeIndex."""
     df = pd.read_parquet(Path(data_dir).expanduser() / f"{split}.parquet")
@@ -32,12 +21,7 @@ def load_split(data_dir: str | Path, split: str, models: Sequence[str] | None = 
 
 
 def subsample_positions(models: pd.Series | np.ndarray, max_per_model: int | None, seed: int = 0) -> np.ndarray:
-    """Sorted row positions keeping at most `max_per_model` rows of each model.
-
-    Sampling is without replacement and depends only on (seed, the rows of that model in
-    file order), so a single-model training run and the per-model baselines see exactly the
-    same training rows for the same cap and seed.
-    """
+    """Sorted row positions keeping at most `max_per_model` rows of each model."""
     m = np.asarray(models)
     if max_per_model is None:
         return np.arange(len(m))
@@ -58,27 +42,8 @@ def format_inputs(df: pd.DataFrame, condition_on_model: bool = False) -> list[st
     return prompts.tolist()
 
 
-# --------------------------------------------------------------------------------------
-# Dataset
-# --------------------------------------------------------------------------------------
-
-
 class PromptDataset(Dataset):
-    """Pre-tokenized prompts with their response length and answering-model id.
-
-    Args:
-        df: rows in the processed schema (needs prompt, model, resp_len).
-        tokenizer: a Hugging Face (fast) tokenizer; special tokens are added and prompts
-            longer than `max_len` are truncated from the right.
-        max_len: maximum number of tokens per prompt, including special tokens.
-        condition_on_model: prefix "[model] " to every prompt.
-        model_to_id: mapping from model name to integer group id; shared across splits so
-            ids are consistent. Defaults to sorted unique models of `df`.
-        tokenize_batch_size: number of prompts per tokenizer call.
-
-    Each item is a dict with input_ids (np.int32 array), resp_len (float), group (int) and
-    index (row position in `df`).
-    """
+    """Pre-tokenized prompts with their response length and answering-model id."""
 
     def __init__(
         self,
@@ -121,10 +86,7 @@ class PromptDataset(Dataset):
         return self.ends - self.starts
 
     def subset(self, positions: np.ndarray) -> "PromptDataset":
-        """A view over the given positions that shares the token buffer (no re-tokenizing).
-
-        The `index` field keeps pointing at rows of the original DataFrame.
-        """
+        """A view over the given positions that shares the token buffer (no re-tokenizing)."""
         pos = np.asarray(positions, dtype=np.int64)
         sub = object.__new__(PromptDataset)
         sub.flat = self.flat
@@ -146,11 +108,7 @@ class PromptDataset(Dataset):
 
 
 class PadCollator:
-    """Pad a list of items to the longest sequence in the batch (dynamic padding).
-
-    `pad_to_multiple_of=8` rounds the padded length up, which helps fp16/bf16 tensor cores
-    on CUDA; leave it None on CPU and MPS.
-    """
+    """Pad a list of items to the longest sequence in the batch (dynamic padding)."""
 
     def __init__(self, pad_token_id: int, pad_to_multiple_of: int | None = None) -> None:
         self.pad_token_id = int(pad_token_id)
@@ -180,20 +138,8 @@ def collate_fn(items: list[dict], pad_token_id: int = 0) -> dict[str, torch.Tens
     return PadCollator(pad_token_id)(items)
 
 
-# --------------------------------------------------------------------------------------
-# Batch sampler
-# --------------------------------------------------------------------------------------
-
-
 class EpochBatchSampler(Sampler[list[int]]):
-    """Shuffled mini-batches, optionally each drawn from a single group (answering model).
-
-    With `by_group=True` the indices of every group are shuffled and cut into batches of
-    `batch_size`, and the batches of all groups are then shuffled together, so each step
-    sees one model and every in-batch pair is a valid ranking pair. Batches smaller than
-    `min_batch` are dropped (a single example has no pairs). Call `set_epoch` before each
-    epoch for a fresh, reproducible order.
-    """
+    """Shuffled mini-batches, optionally each drawn from a single group (answering model)."""
 
     def __init__(
         self,
