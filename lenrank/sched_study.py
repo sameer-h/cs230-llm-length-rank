@@ -129,6 +129,10 @@ def _predictor(head: str, frame: pd.DataFrame, run_dir: Path, meta: dict, shared
         probs = gt.logt_bin_probs(mu, sigma, edges)
         m, cvar = gt.logt_mean_cvar(mu, sigma, cap)
         mean, q90 = m[prompt], logt.quantiles(mu, sigma, [0.9])[:, 0][prompt]
+    elif head == "lognormal":
+        mu, sigma = (frame[c].to_numpy(np.float64)[first] for c in ("pred_lognormal_mu", "pred_lognormal_sigma"))
+        probs = gt.lognormal_bin_probs(mu, sigma, edges)
+        mean, q90 = frame["pred_mean"].to_numpy(np.float64), frame["pred_q90"].to_numpy(np.float64)
     else:
         raise ValueError(f"no scheduling use for head {head}")
     out = {"head": head, "table": gt.GittinsTable(gt.merge_overflow(probs), gt.support_points(edges)),

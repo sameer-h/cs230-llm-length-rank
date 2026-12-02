@@ -481,7 +481,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--encoder", default="distilbert-base-uncased", help="Hub id or local directory")
     p.add_argument("--encoder_revision", default=None, help="optional Hugging Face model and tokenizer revision")
     p.add_argument("--pooling", default="mean", choices=["mean", "cls"])
-    p.add_argument("--dropout", type=float, default=0.1)
+    p.add_argument("--dropout", type=float, default=0.1, help="dropout on the pooled vector before the head")
+    p.add_argument("--encoder_dropout", type=float, default=None,
+                   help="dropout inside the encoder; default: the pretrained configuration")
     p.add_argument("--max_len", type=int, default=512, help="prompt truncation length (tokens)")
     p.add_argument("--batch_size", type=int, default=32)
     p.add_argument("--eval_batch_size", type=int, default=None, help="default: 2 x batch_size")
@@ -671,7 +673,7 @@ def main(argv: Sequence[str] | None = None, on_epoch_complete: Callable[[int], b
 
     # ---- model ----------------------------------------------------------------------------
     model = LengthRanker(args.encoder, n_outputs=n_outputs, pooling=args.pooling, dropout=args.dropout,
-                         revision=args.encoder_revision).to(device)
+                         encoder_dropout=args.encoder_dropout, revision=args.encoder_revision).to(device)
     encoder_revision = getattr(model.encoder.config, "_commit_hash", None)
     bias_init = args.head_bias_init == "prior" and args.loss in ("dist", "l1")
     if bias_init:
