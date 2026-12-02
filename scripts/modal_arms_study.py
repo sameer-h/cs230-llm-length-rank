@@ -1,28 +1,6 @@
-"""Run the equal-budget arm study on Modal: every head on every arm, several seeds each.
-
-One study trains lenrank.train once per (head, arm, seed) with the same hyperparameters,
-picks each run's epoch by validation CRPS (--select_best val_crps, with early stopping), scores
-the selected weights once on the shared test set and then compares arms and heads with
-lenrank.arms_study. Everything lives on the lenrank-qwen-data Volume:
-
-    /data/arm_runs/<study>/<head>-<arm>-s<seed>/   predictions, logs, eval_val/, eval_test/, status.json
-                                                   (a run trains on the container's disk and is copied
-                                                   here when it finishes, without per-epoch snapshots)
-    /data/arm_studies/<study>/status.json          progress of the whole study
-    /data/arm_studies/<study>/analysis/            per_run.csv, summary.md, pairwise.csv, ...
-
-Launch from the repository root (detached; the local process exits once the study is submitted):
+"""Run the arm study on Modal.
 
     python -m scripts.modal_arms_study --request experiments/arms_launch.json
-
-The request file names the study and its grid, see load_request. Relaunching the same study
-skips runs that already finished and repeats the rest, so a failed or interrupted study can be
-resumed by submitting the same request again; never submit a study while it is still running.
-With "action": "analyze" only the comparison is recomputed; "diagnose" writes the tables for the
-diagnostic figures (training loss per epoch, length distributions) to
-/data/arm_studies/<study>/diagnostics/. The arms come from
-scripts/modal_gaussian_prepare.py (/data/qwen_arms_v1) and each run checks their fingerprints
-against that preparation report before training.
 """
 from __future__ import annotations
 
@@ -41,7 +19,6 @@ import modal
 
 app = modal.App("lenrank-arms-study")
 volume = modal.Volume.from_name("lenrank-qwen-data", create_if_missing=False, version=2)
-# Same packages as scripts/modal_gaussian_train.py so Modal reuses that image.
 image = (modal.Image.debian_slim(python_version="3.11")
          .pip_install("torch>=2.2", "transformers>=4.40,<5", "huggingface_hub>=0.34,<1",
                       "numpy>=1.24", "pandas>=2.0", "pyarrow>=14", "scipy>=1.10",
@@ -49,17 +26,14 @@ image = (modal.Image.debian_slim(python_version="3.11")
          .add_local_python_source("lenrank"))
 ROOT = Path("/data")
 HEADS = ("dist", "l1", "gaussian", "tie", "listmle")
-RANK_HEADS = ("listmle",)  # scores only: epochs are picked by validation tau and there is no CRPS to report
+RANK_HEADS = ("listmle",)
 ARMS = ("arm_1x", "arm_4x", "arm_20x")
 MODEL_TAG = "qwen2.5-1.5b-instruct"
-# Hyperparameters shared by every run: the milestone's settings (scripts/run_milestone.sh) with the
-# encoder revision pinned as in experiments/gaussian_1x.json.
 TRAINING = {"encoder": "distilbert-base-uncased", "encoder_revision": "12040accade4e8a0f71eabdb258fecc2e7e948be",
             "pooling": "mean", "dropout": 0.1, "max_len": 512, "batch_size": 32, "learning_rate": 3e-5,
             "weight_decay": 0.01, "warmup_frac": 0.06, "grad_clip": 1.0, "precision": "auto", "cap": 2048, "n_bins": 64}
 REQUEST_KEYS = {"action", "study", "heads", "arms", "seeds", "epochs", "patience", "max_train", "arms_name", "include",
                 "wait_hours", "overrides"}
-# Training settings a study may change for an ablation, with the range each must stay in.
 OVERRIDES = {"dropout": (0.0, 0.95), "encoder_dropout": (0.0, 0.95), "learning_rate": (1e-7, 1e-2),
              "weight_decay": (0.0, 1.0)}
 WAIT_POLL_S = 60.0
@@ -76,16 +50,7 @@ def _now() -> str:
 
 
 def load_request(path: str | Path) -> dict:
-    """Read and check a launch request.
-
-    Keys: study (directory name), heads (subset of HEADS), arms (e.g. ["1x", "4x", "20x"]),
-    seeds, epochs (the most a run trains; the learning-rate schedule spans them), patience
-    (epochs without a better validation CRPS before a run stops) and optionally action
-    ("launch", the default, or "analyze"), max_train (rows per arm, for smoke tests only),
-    arms_name (prepared arms directory on the Volume, default qwen_arms_v1), include (other
-    studies whose finished runs join this study's comparison, e.g. a baseline trained separately)
-    and wait_hours (how long to wait for the arms directory if it is still being built).
-    """
+    """Read and check a launch request."""
     request = {"action": "launch", "max_train": None, "arms_name": "qwen_arms_v1", "include": [], "wait_hours": 0,
                "overrides": {}, **json.loads(Path(path).read_text())}
     missing, extra = REQUEST_KEYS - set(request), set(request) - REQUEST_KEYS
@@ -104,7 +69,7 @@ def load_request(path: str | Path) -> dict:
 
 
 def build_specs(request: dict) -> list[dict]:
-    """One training spec per (head, arm, seed); they differ only in those three fields."""
+    """One training spec per head, arm and seed."""
     heads, seeds = list(request["heads"]), list(request["seeds"])
     arms = [a if a.startswith("arm_") else f"arm_{a}" for a in request["arms"]]
     if not heads or not arms or not seeds or len(set(heads)) != len(heads) or len(set(arms)) != len(arms) or len(set(seeds)) != len(seeds):
@@ -143,7 +108,7 @@ def train_argv(spec: dict, data_dir: str | Path, out_dir: str | Path) -> list[st
     if spec.get("encoder_dropout") is not None:
         argv += ["--encoder_dropout", str(spec["encoder_dropout"])]
     if spec["head"] == "dist":
-        argv.append("--save_model")  # the scheduling experiments reuse the distribution head
+        argv.append("--save_model")
     return argv
 
 
@@ -161,7 +126,6 @@ def _write_json(path: Path, obj: dict) -> None:
     path.write_text(json.dumps(obj, indent=2, default=str))
 
 
-# A10G: with four times the training rows a run takes about 2.5 hours on a T4.
 @app.function(image=image, gpu="A10G", timeout=6 * 60 * 60, volumes={"/data": volume}, max_containers=9)
 def run_remote(spec: dict, study: str, arms_name: str, source: dict) -> dict:
     from lenrank import eval_dist, train
@@ -180,7 +144,7 @@ def run_remote(spec: dict, study: str, arms_name: str, source: dict) -> dict:
             raise ValueError(f"{name} already finished with a different configuration")
         return {"run_id": name, "state": "evaluated", "skipped": True}
     if run_dir.exists():
-        shutil.rmtree(run_dir)  # an unfinished attempt; start over
+        shutil.rmtree(run_dir)
     run_dir.mkdir(parents=True)
     _write_json(run_dir / "spec.json", spec)
     _write_json(run_dir / "provenance.json", {"source": source, "arms_name": arms_name,
@@ -196,7 +160,7 @@ def run_remote(spec: dict, study: str, arms_name: str, source: dict) -> dict:
                 shutil.copy2(scratch / name / log, run_dir / log)
         _write_json(status_path, {**running, "completed_epochs": epoch})
         volume.commit()
-        return False  # never asks training to stop
+        return False
 
     try:
         result = train.main(train_argv(spec, arms_dir / spec["arm"], scratch), on_epoch_complete=publish_progress)
@@ -236,7 +200,7 @@ def analyze_remote(study: str, cap: float = 2048, include: tuple[str, ...] = ())
 
 @app.function(image=image, cpu=0.25, timeout=24 * 60 * 60, volumes={"/data": volume})
 def analyze_later_remote(study: str, cap: float, include: tuple[str, ...], wait_hours: float) -> dict:
-    """The joint analysis, once this study and every study it includes have finished."""
+    """Run the joint analysis once the studies have finished."""
     from lenrank.remote_wait import wait_for_studies
 
     volume.reload()
@@ -275,7 +239,7 @@ def study_remote(specs: list[dict], study: str, arms_name: str, source: dict, in
 
     save()
     try:
-        if wait_hours:  # the arms may still be on their way (a generation job writes them when it finishes)
+        if wait_hours:
             report, deadline = ROOT / arms_name / "cap_report.json", time.monotonic() + 3600 * wait_hours
             while not report.exists() and time.monotonic() < deadline:
                 if status["state"] != "waiting for arms":

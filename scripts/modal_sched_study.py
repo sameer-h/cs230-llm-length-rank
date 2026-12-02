@@ -1,23 +1,6 @@
-"""Run the scheduling experiment on Modal (CPU only).
-
-One study replays the test set through lenrank.sim.batching for every cell of a grid
-(load, slots, prefill cost, training seed, simulation seed) and every policy of
-lenrank.sched_study, using the test predictions that the arm study left on the Volume:
-
-    /data/arm_runs/<study>/<head>-<arm>-s<seed>/      inputs (test.parquet, test_probs.npy, meta.json)
-    /data/sched_studies/<study>/request.json          the grid this study was launched with
-    /data/sched_studies/<study>/cells/<cell>.json     result rows of one cell, written when it finishes
-    /data/sched_studies/<study>/analysis/             rows.csv, summary.csv, summary.md, paired.csv
-    /data/sched_studies/<study>/inputs_s<seed>.npz    the predictions the simulator used, in one file
-    /data/sched_studies/<study>/status.json           progress
-
-Launch from the repository root (detached):
+"""Run the scheduling experiment on Modal.
 
     python -m scripts.modal_sched_study --request experiments/sched_launch.json
-
-Request keys are those of lenrank.sched_study.build_cells; "runs" maps a predictor key to
-"<arm study>/<head>-<arm>". Submitting the same request again only runs the cells that have no
-result yet, so an interrupted study can be resumed. A different grid needs a new study name.
 """
 from __future__ import annotations
 
@@ -32,7 +15,6 @@ import modal
 
 app = modal.App("lenrank-sched-study")
 volume = modal.Volume.from_name("lenrank-qwen-data", create_if_missing=False, version=2)
-# Same packages as scripts/modal_arms_study.py so Modal reuses that image.
 image = (modal.Image.debian_slim(python_version="3.11")
          .pip_install("torch>=2.2", "transformers>=4.40,<5", "huggingface_hub>=0.34,<1",
                       "numpy>=1.24", "pandas>=2.0", "pyarrow>=14", "scipy>=1.10",
@@ -40,7 +22,7 @@ image = (modal.Image.debian_slim(python_version="3.11")
          .add_local_python_source("lenrank"))
 ROOT = Path("/data")
 WAIT_POLL_S = 60.0
-_PREDICTORS: dict = {}  # per container: training seed -> loaded predictions
+_PREDICTORS: dict = {}
 
 
 def _name(value: str) -> str:
@@ -59,7 +41,7 @@ def _write_json(path: Path, obj) -> None:
 
 
 def load_request(path: str | Path) -> dict:
-    """Read the request; the grid itself is validated on Modal, where lenrank is installed."""
+    """Read the launch request."""
     request = json.loads(Path(path).read_text())
     _name(request["study"])
     for other in (request.get("wait_for") or {}).get("studies", []):
@@ -68,11 +50,7 @@ def load_request(path: str | Path) -> dict:
 
 
 def split_wait(request: dict) -> tuple[dict, dict | None]:
-    """The grid request and, apart from it, what to wait for before starting.
-
-    "wait_for": {"studies": [arm studies], "hours": h} holds the study back until those arm
-    studies are completed (their predictors are its inputs). It is not part of the grid.
-    """
+    """Split the request into the grid and what to wait for."""
     request = dict(request)
     return request, request.pop("wait_for", None)
 
@@ -91,7 +69,7 @@ def _predictors(request: dict, seed: int) -> dict:
 
 
 def _export_inputs(request: dict, seed: int, path: Path) -> None:
-    """Everything the simulator read for one training seed, as one compressed file."""
+    """Save what the simulator read for one training seed."""
     import numpy as np
 
     preds = _predictors(request, seed)

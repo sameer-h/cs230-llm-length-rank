@@ -1,21 +1,6 @@
-"""Two follow-up jobs on Modal: a larger equal-budget dataset, and the recompute-cost measurement.
-
-Launch from the repository root (detached):
+"""Generate the larger dataset and measure the recompute cost on Modal.
 
     python -m scripts.modal_scale_up --request experiments/scale_launch.json
-
-The request lists "actions" and their settings:
-
-    generate      Generate the training stages at --size_scale (4 gives 160,000 x 1, 40,000 x 4 and
-                  8,000 x 20) into /data/<gen_name> with the settings of the original run, on
-                  "shards" T4 workers in parallel, then build the arms in /data/<arms_name> with the
-                  original validation and test sets (/data/qwen_gen). Progress is written to
-                  /data/<gen_name>/scale_status.json. Rerunning resumes: finished chunks are kept.
-    measure_cost  Time prefill and decode of the served model in vLLM on a T4 and write
-                  /data/cost_measurement/result.json. The simulator's recompute cost c is the time
-                  to prefill one token divided by the time of one decode step.
-
-Train on the new arms with scripts/modal_arms_study.py and "arms_name": "<arms_name>".
 """
 from __future__ import annotations
 
@@ -28,7 +13,6 @@ import modal
 
 app = modal.App("lenrank-scale-up")
 volume = modal.Volume.from_name("lenrank-qwen-data", create_if_missing=False, version=2)
-# Same packages as scripts/modal_generate.py so Modal reuses that image.
 gen_image = (
     modal.Image.debian_slim(python_version="3.11")
     .pip_install(
@@ -42,7 +26,7 @@ gen_image = (
     .add_local_python_source("lenrank")
 )
 ROOT = Path("/data")
-ORIGINAL_GEN = "qwen_gen"  # validation and test stages, and the settings to reproduce
+ORIGINAL_GEN = "qwen_gen"
 MODEL = "Qwen/Qwen2.5-1.5B-Instruct"
 TRAIN = ("train_l1", "train_l4", "train_l20")
 
@@ -63,7 +47,7 @@ def _write_json(path: Path, obj) -> None:
 
 
 def gen_argv(out_dir: str | Path, size_scale: float, shard: str | None = None) -> list[str]:
-    """Arguments of lenrank.gen.generate: the original run's settings (scripts/modal_generate.py) at another scale."""
+    """Arguments for lenrank.gen.generate."""
     argv = ["--data_dir", str(ROOT / "processed"), "--out_dir", str(out_dir), "--stage", *TRAIN, "--model", MODEL,
             "--backend", "vllm", "--attention_backend", "TRITON_ATTN", "--max_tokens", "2048",
             "--max_model_len", "4096", "--max_prompt_tokens", "2048", "--gpu_mem", "0.85", "--chunk_gens", "4000",
@@ -106,7 +90,6 @@ def prepare_scaled(gen_name: str, arms_name: str, size_scale: float) -> dict:
     final = ROOT / _name(arms_name)
     if final.exists():
         raise FileExistsError(f"{final} already exists")
-    # One directory that looks like a generation run: the new training stages, the original evaluation stages.
     view = Path(tempfile.mkdtemp(prefix="gen-view-"))
     for source, names in ((ROOT / _name(gen_name), (*TRAIN, "prompts_train.parquet", "prompts_train.json")),
                           (ROOT / ORIGINAL_GEN, ("val", "test", "prompts_val.parquet", "prompts_val.json",
@@ -139,14 +122,13 @@ def generate_scaled(gen_name: str, arms_name: str, size_scale: float, n_shards: 
 
     save()
     try:
-        # The frozen prompt list is shared by every worker, so it is built once, before they start.
         args = generate.build_parser().parse_args(gen_argv(out, size_scale))
         need = stage_target(STAGES["train_l1"], size_scale)
         manifest = generate.prompt_manifest(out, unique_prompts(args.data_dir, "train", args.seed), "train", need,
                                             AutoTokenizer.from_pretrained(args.model), args)
-        generate.write_stage_configs(args)  # once, here: workers that all wrote these files tripped over each other
+        generate.write_stage_configs(args)
         save(state="generating", prompts=int(len(manifest)))
-        for _ in range(3):  # a worker that was interrupted leaves chunks for the next round
+        for _ in range(3):
             results = list(gen_worker.map(range(n_shards), kwargs={"n_shards": n_shards, "gen_name": gen_name,
                                                                    "size_scale": size_scale}, return_exceptions=True))
             failed = [f"{type(r).__name__}: {r}"[:300] for r in results if isinstance(r, BaseException)]
@@ -167,7 +149,7 @@ def generate_scaled(gen_name: str, arms_name: str, size_scale: float, n_shards: 
 
 @app.function(image=gen_image, gpu="T4", timeout=2 * 60 * 60, volumes={"/data": volume})
 def measure_cost(trials: int = 5) -> dict:
-    """Prefill and decode timings of the served model, from differences between vLLM generate calls."""
+    """Time prefill and decode on the served model."""
     import copy
     import statistics
     import time
@@ -184,7 +166,7 @@ def measure_cost(trials: int = 5) -> dict:
     rng = np.random.default_rng(0)
 
     def run(batch: int, prompt_len: int, new_tokens: int) -> float:
-        """Seconds for `batch` fresh random prompts of prompt_len tokens that each produce exactly new_tokens."""
+        """Seconds to generate new_tokens for a batch of random prompts."""
         params = copy.deepcopy(backend.base)
         params.n, params.seed = 1, None
         params.max_tokens = params.min_tokens = int(new_tokens)
@@ -200,11 +182,11 @@ def measure_cost(trials: int = 5) -> dict:
     def median(batch: int, prompt_len: int, new_tokens: int) -> float:
         return statistics.median(run(batch, prompt_len, new_tokens) for _ in range(trials))
 
-    for _ in range(3):  # warm up kernels and the allocator
+    for _ in range(3):
         run(8, 512, 32)
     prefill_lengths, short, long = [128, 512, 1024, 2000], 16, 272
     prefill = {n: median(1, n, 1) for n in prefill_lengths}
-    slope = float(np.polyfit(prefill_lengths, [prefill[n] for n in prefill_lengths], 1)[0])  # seconds per prompt token
+    slope = float(np.polyfit(prefill_lengths, [prefill[n] for n in prefill_lengths], 1)[0])
     decode = {}
     for batch in (1, 8, 32):
         a, b = median(batch, 128, short), median(batch, 128, long)
