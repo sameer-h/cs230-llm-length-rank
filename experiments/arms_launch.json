@@ -1,11 +1,11 @@
 {
   "action": "launch",
-  "study": "drop-v2-d00",
+  "study": "drop-v2-h05",
   "heads": ["dist"],
   "arms": ["1x"],
   "seeds": [0, 1, 2],
   "epochs": 6,
   "patience": 3,
   "arms_name": "qwen_arms_v2",
-  "overrides": {"dropout": 0.0, "encoder_dropout": 0.0}
+  "overrides": {"dropout": 0.5}
 }
