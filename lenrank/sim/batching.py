@@ -1,39 +1,4 @@
-"""Continuous-batching queue simulator with preemption and recompute cost.
-
-The server decodes up to `n_slots` requests at once, one token per request per unit of time
-(time is measured in decode steps). A request first pays its prefill, `prefill_cost` time
-units per prompt token, then produces its response. A preempted request loses its cache:
-when it is resumed it pays `prefill_cost` for its prompt and for every token it had already
-produced before it produces the next one. With one slot, no preemption and no prefill this is
-the single-server queue of lenrank.sim.simulator, and it reproduces that simulator exactly.
-
-A policy gives every request a rank; lower runs first. Ranks must not rise while a request
-runs, except at the ages the policy asks to be reviewed (`next_review`). A preemptive policy
-lets the best waiting request (the challenger) take the slot of the worst running one when its
-rank is lower. Preemption is not free, so the challenger's rank can be charged for the recompute
-it would cause, by adding to its setup (`charge`):
-
-    "none"   nothing
-    "own"    the victim's recompute time
-    "queue"  the victim's recompute time once per waiting request per slot, since the extra
-             work delays every request that is waiting for a slot; `charge_scale` multiplies
-             it (1 / (1 - load) also counts the requests that arrive before the queue drains)
-
-With a charge, a second waiting request is also considered as challenger when the policy
-defines `commit` (an ordering by expected work to completion): a large charge favours requests
-that are sure to finish over requests with a small chance of finishing soon.
-
-Two optional mechanisms sit on top:
-
-* escalation: a waiting request becomes urgent at a time the policy chooses. Urgent requests
-  run before all others, take the slot of the worst non-urgent request if no slot is free, and
-  are not preempted until their urgency budget (slot time) is used up. `Deadline` uses this for
-  the fairness deadline and `StarvationGuard` for the starvation counter of Fu et al. (2024).
-* scan: a policy with a `pick` method chooses among the waiting requests each time a slot
-  frees up (non-preemptive). `TieScore` uses this because its score depends on the queue.
-
-The simulator ignores the slowdown that prefill causes for the other requests in the batch.
-"""
+"""Continuous-batching queue simulator with preemption and recompute cost."""
 from __future__ import annotations
 
 import heapq
@@ -48,15 +13,12 @@ _FINISH, _REVIEW, _QUANTUM = 0, 1, 2
 
 @dataclass
 class SimResult:
-    completion: np.ndarray  # completion time of each request
-    preemptions: np.ndarray  # times each request was preempted
-    busy_time: float  # slot time used, all requests
-    recompute_time: float  # slot time spent redoing work lost to preemption
+    completion: np.ndarray
+    preemptions: np.ndarray
+    busy_time: float
+    recompute_time: float
 
 
-# --------------------------------------------------------------------------------------
-# Policies
-# --------------------------------------------------------------------------------------
 CHARGES = ("none", "own", "queue")
 
 
@@ -75,7 +37,7 @@ class Policy:
         return INF
 
     def escalation(self, j: int, age: float, setup: float, since: float) -> float:
-        """Time at which request j becomes urgent, given it has been waiting since `since`."""
+        """Time when a waiting request becomes urgent."""
         return INF
 
     def running_escalation(self, j: int, age: float, setup: float) -> float:
@@ -85,13 +47,12 @@ class Policy:
         return 0.0
 
     def urgent_budget(self, j: int, age: float, setup: float) -> float:
-        """Slot time an escalated request stays urgent."""
+        """How long an urgent request stays urgent."""
         return INF
 
 
 class Static(Policy):
-    """Fixed key per request: arrival time for first-come-first-served, a predicted length for
-    shortest-first. With preemptive=True a waiting request with a lower key takes a slot."""
+    """Order requests by a fixed key."""
 
     def __init__(self, key, preemptive: bool = False):
         self.key = np.asarray(key, dtype=np.float64).reshape(-1).tolist()
@@ -102,8 +63,7 @@ class Static(Policy):
 
 
 class Remaining(Policy):
-    """Preemptive, ranked by size minus tokens produced. The true lengths give shortest
-    remaining processing time; a point prediction gives its plug-in version."""
+    """Preemptive: order by predicted tokens left."""
 
     preemptive = True
 
@@ -119,8 +79,7 @@ class Remaining(Policy):
 
 
 class Gittins(Policy):
-    """Preemptive, ranked by the Gittins index of the predicted distribution (lenrank.sim.gittins).
-    index[j] is the row of the table that holds request j's prediction."""
+    """Preemptive: order by the Gittins rank of the predicted distribution."""
 
     preemptive = True
 
@@ -142,11 +101,7 @@ class Gittins(Policy):
 
 
 class Deadline(Policy):
-    """Adds a completion deadline to a preemptive policy. A request becomes urgent when its
-    predicted remaining work (setup plus what is left of its predicted 90th percentile) no
-    longer fits before its deadline; urgent requests run earliest deadline first. The protection
-    covers that predicted work only: a request that runs past its predicted 90th percentile is an
-    ordinary request again and is never urgent a second time."""
+    """Adds a completion deadline to a preemptive policy."""
 
     escalates = True
 
@@ -175,9 +130,7 @@ class Deadline(Policy):
 
 
 class StarvationGuard(Policy):
-    """Starvation counter of Fu et al. (2024): a request that waits `starve_after` time units
-    without being scheduled is promoted above all others and keeps that priority for `quantum`
-    units of slot time. Promoted requests are ordered by the base policy's rank."""
+    """Starvation counter from Fu et al. (2024)."""
 
     escalates = True
 
@@ -202,9 +155,7 @@ class StarvationGuard(Policy):
 
 
 class TieScore(Policy):
-    """Scheduler of Zheng et al. (2026), non-preemptive. The score of a waiting request is
-    (mean + beta * cvar) * gamma ** (waited / tau) with beta = clip(0.1 * queue / slots, 0.1, 0.5);
-    the lowest score runs next."""
+    """Scheduler from Zheng et al. (2026)."""
 
     def __init__(self, mean, cvar, arrivals, gamma: float = 0.9, tau: float = 30.0):
         self.mean = np.asarray(mean, dtype=np.float64).reshape(-1)
@@ -222,12 +173,9 @@ class TieScore(Policy):
         return waiting[int(np.argmin(score))]
 
 
-# --------------------------------------------------------------------------------------
-# Engine
-# --------------------------------------------------------------------------------------
 def simulate(arrivals, lengths, policy: Policy, n_slots: int = 1, prompt_len=None,
              prefill_cost: float = 0.0) -> SimResult:
-    """Run every request to completion and return completion times aligned with the inputs."""
+    """Run every request to completion and return the completion times."""
     a = np.asarray(arrivals, dtype=np.float64).reshape(-1)
     n = a.size
     length = np.asarray(lengths, dtype=np.float64).reshape(-1).tolist()
@@ -247,8 +195,8 @@ def simulate(arrivals, lengths, policy: Policy, n_slots: int = 1, prompt_len=Non
     urgent = [False] * n
     budget = [INF] * n
     version = [0] * n
-    since = [0.0] * n  # last time a running request's state was brought up to date
-    bound = [INF] * n  # upper bound on a running request's current rank
+    since = [0.0] * n
+    bound = [INF] * n
     ev_time, ev_kind, ev_age = [INF] * n, [0] * n, [0.0] * n
     completion = np.full(n, np.nan)
     preemptions = np.zeros(n, dtype=np.int64)
@@ -284,7 +232,7 @@ def simulate(arrivals, lengths, policy: Policy, n_slots: int = 1, prompt_len=Non
         return heap[0] if heap else None
 
     def plan(j):
-        """Next thing that happens to running request j if it is left alone."""
+        """What happens next to a running request if left alone."""
         base = since[j] + setup[j]
         when, kind = base + (length[j] - age[j]), _FINISH
         review = next_review(j, age[j])
@@ -313,7 +261,7 @@ def simulate(arrivals, lengths, policy: Policy, n_slots: int = 1, prompt_len=Non
         since[j] = now
 
     def start(j, now):
-        version[j] += 1  # drops its queue and timer entries
+        version[j] += 1
         state["waiting"] -= 1
         running.append(j)
         since[j] = now
