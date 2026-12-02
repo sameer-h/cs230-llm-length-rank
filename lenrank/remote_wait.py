@@ -1,9 +1,4 @@
-"""Wait for studies that another job is still running.
-
-Each study keeps a status.json with a "state". A job that depends on other studies (the
-scheduling experiment needs trained predictors, a joint analysis needs every study it
-includes) polls those files and starts once all of them are completed.
-"""
+"""Wait for studies that another job is still running."""
 from __future__ import annotations
 
 import json
@@ -15,17 +10,13 @@ from typing import Callable, Iterable
 def _state(root: Path, study: str) -> str:
     try:
         return str(json.loads((root / study / "status.json").read_text()).get("state", ""))
-    except (OSError, ValueError):  # not started yet, or caught while being written
+    except (OSError, ValueError):
         return ""
 
 
 def wait_for_studies(root: str | Path, studies: Iterable[str], hours: float, refresh: Callable[[], None],
                      poll_s: float = 60.0) -> int:
-    """Block until every study under `root` is completed; returns how many times it polled.
-
-    `refresh` brings the local view of `root` up to date (a Volume reload). A study in state
-    "failed" raises RuntimeError; running out of `hours` raises TimeoutError.
-    """
+    """Wait until every listed study is completed."""
     root, studies = Path(root), list(studies)
     deadline, polls = time.monotonic() + 3600.0 * hours, 0
     while True:

@@ -1,8 +1,4 @@
-"""Print the most frequent answering models in the processed training split.
-
-Used by the run scripts so model names never have to be typed by hand:
-    MODELS=$(python -m lenrank.select_models --data_dir data/processed --top_k 6)
-"""
+"""Print the most frequent answering models in the processed training split."""
 from __future__ import annotations
 
 import argparse

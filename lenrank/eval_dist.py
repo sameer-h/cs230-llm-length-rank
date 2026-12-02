@@ -1,31 +1,7 @@
-"""Evaluate response-length predictions as distributions: CRPS, interval coverage, NLL, Kendall tau.
+"""Evaluate response-length predictions as distributions.
 
-Reads `<preds_dir>/<run>/<split>.parquet` (plus `<split>_probs.npy` and `meta.json` when
-present) for each run and classifies it by what it predicts:
-
-* distribution runs (a probability file exists): CRPS, 50% / 90% central-interval coverage,
-  censored bin NLL, MAE of the predicted median, Kendall tau of the predicted mean (the
-  run's score) and, for reference, of the predicted median;
-* point runs (a `pred_len` column, or an mse_log / l1 run whose meta.json lets us rebuild
-  it): CRPS of the point forecast (= absolute error on [1, cap]), Kendall tau;
-* rank-only runs (anything else, e.g. ListMLE or random scores): Kendall tau only.
-
-CRPS is computed on [1, cap] in tokens for every run, so distribution heads and point
-regressors are compared on one proper scoring rule (Gneiting and Raftery 2007). Censored
-responses (flag or length >= cap) are scored as "longer than the cap".
-
-Multi-response test sets (several rows per prompt_hash): CRPS, NLL and coverage average over
-all responses, and Kendall tau compares each prompt's score with the prompt's mean observed
-length (censored lengths counted at the cap). With one response per prompt this is the
-usual tau against the observed (cap-clipped) length.
-
-Usage:
-    python -m lenrank.eval_dist --preds_dir results/preds \
-        --runs db_dist db_l1 db_mse_log db_listmle --model vicuna-13b --cap 2048 \
-        --data_dir data/processed --out_dir results/eval_v2
-
-Outputs in --out_dir: metrics.csv, coverage_curve.csv, table_rows.tex (booktabs rows),
-calibration.{pdf,png} (nominal vs observed central-interval coverage), eval_meta.json.
+    python -m lenrank.eval_dist --preds_dir results/preds --runs db_dist db_l1 db_mse_log db_listmle \
+        --model vicuna-13b --cap 2048 --data_dir data/processed --out_dir results/eval_v2
 """
 from __future__ import annotations
 
@@ -61,11 +37,6 @@ def display(run: str) -> str:
     return DISPLAY.get(run, run)
 
 
-# --------------------------------------------------------------------------------------
-# Loading
-# --------------------------------------------------------------------------------------
-
-
 def _lookup_columns(df: pd.DataFrame, data_dir: Path | None, split: str, cols: list[str]) -> pd.DataFrame:
     """Fill missing columns (prompt_hash, censored) from the processed split by conversation_id."""
     missing = [c for c in cols if c not in df.columns]
@@ -89,7 +60,7 @@ def _lookup_columns(df: pd.DataFrame, data_dir: Path | None, split: str, cols: l
 
 
 def _rebuild_pred_len(df: pd.DataFrame, meta: dict) -> np.ndarray | None:
-    """pred_len for point runs written before the column existed (from meta.json)."""
+    """Recover pred_len for older point runs that did not save it."""
     loss = meta.get("loss")
     s = df["score"].to_numpy(np.float64)
     if loss == "mse_log" and meta.get("target_log1p_std") is not None:
@@ -161,11 +132,7 @@ def align(runs: list[dict]) -> list[dict]:
 
 
 def share_columns(runs: list[dict], cols: tuple[str, ...] = ("prompt_hash", "censored")) -> list[dict]:
-    """Copy prompt_hash / censored by conversation_id from runs that have them to runs that do not.
-
-    Rank-only and older prediction files lack these columns; without this, a multi-response
-    test set would be grouped by prompt for some runs and by row for others.
-    """
+    """Copy prompt_hash / censored by conversation_id from runs that have them to runs that do not."""
     out = [dict(r) for r in runs]
     for c in cols:
         src = next((r["df"] for r in runs if c in r["df"].columns), None)
@@ -177,18 +144,13 @@ def share_columns(runs: list[dict], cols: tuple[str, ...] = ("prompt_hash", "cen
                 df = r["df"].copy()
                 df[c] = df["conversation_id"].map(lookup).to_numpy()
                 if c == "censored" and df[c].isna().any():
-                    continue  # partial flags would be ambiguous; fall back to resp_len >= cap
+                    continue
                 r["df"] = df
     return out
 
 
-# --------------------------------------------------------------------------------------
-# Metrics
-# --------------------------------------------------------------------------------------
-
-
 def prompt_keys(df: pd.DataFrame) -> np.ndarray:
-    """Integer prompt id per row: (model, prompt_hash), or one prompt per row without hashes."""
+    """Integer id of each row's prompt."""
     if "prompt_hash" in df.columns and df["prompt_hash"].notna().all():
         key = df["prompt_hash"].astype(str)
         if "model" in df.columns:
@@ -272,11 +234,6 @@ def evaluate_run(r: dict, cap: float, levels: list[float]) -> tuple[dict, np.nda
     return row, curve
 
 
-# --------------------------------------------------------------------------------------
-# Outputs
-# --------------------------------------------------------------------------------------
-
-
 def _tex_escape(s: str) -> str:
     for a, b in (("\\", r"\textbackslash{}"), ("&", r"\&"), ("%", r"\%"), ("_", r"\_"), ("#", r"\#")):
         s = s.replace(a, b)
@@ -284,7 +241,7 @@ def _tex_escape(s: str) -> str:
 
 
 def latex_rows(metrics: pd.DataFrame) -> str:
-    """Booktabs body rows: method & CRPS & 90% cov. & 50% cov. & NLL & Kendall tau-b."""
+    """Table rows for the report."""
 
     def fmt(v, spec: str, scale: float = 1.0) -> str:
         v = np.nan if v is None else float(v)
@@ -331,7 +288,7 @@ def plot_calibration(curves: dict[str, np.ndarray], levels: list[float], out_dir
     for side in ("left", "bottom"):
         ax.spines[side].set_color("#8a8984")
     ax.tick_params(colors="#52514e")
-    if len(curves) > 1:  # below the axes, so long method names never cover the curves
+    if len(curves) > 1:
         fig.set_figheight(2.5 + 0.16 * len(curves))
         fig.legend(loc="outside lower center", frameon=False, handlelength=1.4, ncol=1)
     for ext in ("pdf", "png"):

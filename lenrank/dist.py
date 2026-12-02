@@ -1,31 +1,4 @@
-"""Binned response-length distributions: bins, CDF, quantiles, censored NLL, CRPS, coverage.
-
-The distribution head outputs probabilities p(b | x) over `n_bins` length bins: n_bins - 1
-finite bins log-spaced over [1, cap) plus one overflow bin [cap, inf) that absorbs responses
-that hit the generation cap (right-censored). Inside a finite bin the length is modeled as
-uniform in log space, so the CDF is piecewise linear in log(z) and every quantity below
-(CDF, quantiles, CRPS) has a simple vectorized form. The overflow bin has no shape: the
-CDF is resolved only on [1, cap], and its mass sits above the cap.
-
-Conventions
------------
-- `edges` has n_bins entries, edges[0] = 1 and edges[-1] = cap. Finite bin k (0 <= k <= n_bins - 2)
-  is [edges[k], edges[k+1]); bin n_bins - 1 is [cap, inf). So `probs.shape[1] == len(edges)`.
-- A row is censored when its flag says so or when its length is >= cap (the head cannot
-  resolve lengths above the cap, so such rows are censored by construction).
-- All NumPy functions work in float64, renormalize probability rows, and process rows in
-  chunks so 100k x 512 evaluations fit in memory.
-
-References
-----------
-- Gneiting and Raftery, "Strictly Proper Scoring Rules, Prediction, and Estimation", JASA 2007:
-  the CRPS (Section 4.2) and its kernel form CRPS(F, y) = E|X - y| - 0.5 E|X - X'| (eq. 21),
-  and the logarithmic score (negative log-likelihood) as a proper scoring rule.
-- Gneiting, Balabdaoui and Raftery, "Probabilistic forecasts, calibration and sharpness",
-  JRSS-B 2007: central prediction-interval coverage as a calibration check.
-- Klein and Moeschberger, "Survival Analysis", 2003: right-censored likelihood, where a
-  censored observation contributes its survival probability P(Y >= c).
-"""
+"""Binned response-length distributions."""
 from __future__ import annotations
 
 from typing import Sequence
@@ -47,30 +20,19 @@ __all__ = [
     "DEFAULT_QUANTILES",
 ]
 
-# Quantiles written to prediction files (median and the 80% and 90% central intervals).
 DEFAULT_QUANTILES = {"pred_median": 0.5, "pred_q05": 0.05, "pred_q10": 0.10, "pred_q90": 0.90, "pred_q95": 0.95}
 _CHUNK_ROWS = 4096
 _TINY = 1e-300
 
 
-# --------------------------------------------------------------------------------------
-# Bins
-# --------------------------------------------------------------------------------------
-
-
 def make_log_bins(cap: float = 2048, n_bins: int = 64) -> np.ndarray:
-    """Bin edges: n_bins - 1 log-spaced finite bins over [1, cap) plus the overflow bin [cap, inf).
-
-    Returns the n_bins edges np.geomspace(1, cap, n_bins); the last edge is the cap and
-    starts the overflow bin, so the head needs exactly n_bins outputs. With cap = 2048 and
-    64 bins each finite bin spans a factor of about 1.13 in length.
-    """
+    """Log-spaced bin edges from 1 to the cap."""
     if n_bins < 2:
         raise ValueError("n_bins must be >= 2 (at least one finite bin plus the overflow bin)")
     if cap <= 1:
         raise ValueError("cap must exceed 1")
     edges = np.geomspace(1.0, float(cap), int(n_bins))
-    edges[0], edges[-1] = 1.0, float(cap)  # exact endpoints regardless of NumPy version
+    edges[0], edges[-1] = 1.0, float(cap)
     return edges
 
 
@@ -82,22 +44,14 @@ def _check_edges(edges) -> np.ndarray:
 
 
 def bin_index(lengths, edges) -> np.ndarray:
-    """Bin of each length: finite bin k with edges[k] <= y < edges[k+1], overflow for y >= cap.
-
-    Lengths below edges[0] (e.g. an empty response) fall in bin 0. Returns int64.
-    """
+    """Bin number of each length."""
     e = _check_edges(edges)
     y = np.asarray(lengths, dtype=np.float64).reshape(-1)
     return np.clip(np.searchsorted(e, y, side="right") - 1, 0, e.size - 1).astype(np.int64)
 
 
 def censored_flags(lengths, cap: float, censored=None) -> np.ndarray:
-    """Boolean censoring flags: the given column (when present) OR length >= cap.
-
-    The LMSYS logs have no flag, so censoring is derived from the cap. Generated data
-    carries an explicit `censored` column (finish_reason == 'length'); lengths at or above
-    the cap are censored either way because the head has no resolution beyond the cap.
-    """
+    """True for responses that hit the token cap."""
     y = np.asarray(lengths, dtype=np.float64).reshape(-1)
     flags = y >= float(cap)
     if censored is not None:
@@ -115,13 +69,8 @@ def bin_representatives(edges, overflow_value: float | None = None) -> np.ndarra
     return np.append(reps, float(e[-1] if overflow_value is None else overflow_value))
 
 
-# --------------------------------------------------------------------------------------
-# CDF, quantiles, mean
-# --------------------------------------------------------------------------------------
-
-
 def _as_probs(probs, n_bins: int) -> np.ndarray:
-    """float64 [N, n_bins] with rows renormalized (softmax outputs saved as float32)."""
+    """Bin probabilities as float64, rows summing to 1."""
     P = np.asarray(probs, dtype=np.float64)
     if P.ndim == 1:
         P = P[None, :]
@@ -132,12 +81,12 @@ def _as_probs(probs, n_bins: int) -> np.ndarray:
 
 
 def _mass_below_edges(P: np.ndarray) -> np.ndarray:
-    """C[:, k] = total mass of bins below edge k (k = 0..B-1); C[:, B-1] = 1 - p_overflow."""
+    """Probability mass below each bin edge."""
     return np.concatenate([np.zeros((P.shape[0], 1)), np.cumsum(P[:, :-1], axis=1)], axis=1)
 
 
 def _finite_position(e: np.ndarray, z: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Finite bin k and log-space fraction in [0, 1] of each point z (z >= cap -> last bin, 1)."""
+    """Bin and position inside the bin for each point."""
     loge = np.log(e)
     k = np.clip(np.searchsorted(e, z, side="right") - 1, 0, e.size - 2)
     frac = (np.log(np.maximum(z, e[0])) - loge[k]) / (loge[k + 1] - loge[k])
@@ -145,12 +94,7 @@ def _finite_position(e: np.ndarray, z: np.ndarray) -> tuple[np.ndarray, np.ndarr
 
 
 def probs_to_cdf_on_grid(probs, edges, grid) -> np.ndarray:
-    """CDF F(z) at every grid point for every row, shape [N, G].
-
-    Within a finite bin the CDF is linear in log(z) (length uniform in log space). F is 0
-    below edges[0]; at and above the cap it equals 1 - p_overflow, because the overflow
-    mass lies somewhere above the cap and the CDF is not resolved there.
-    """
+    """CDF of every row on a grid of lengths."""
     e = _check_edges(edges)
     P = _as_probs(probs, e.size)
     z = np.asarray(grid, dtype=np.float64).reshape(-1)
@@ -161,7 +105,7 @@ def probs_to_cdf_on_grid(probs, edges, grid) -> np.ndarray:
 
 
 def _cdf_at_rows(P: np.ndarray, e: np.ndarray, z: np.ndarray) -> np.ndarray:
-    """F_i(z_i): each row's CDF at its own point (P already normalized)."""
+    """CDF of each row at its own point."""
     k, frac = _finite_position(e, z)
     r = np.arange(P.shape[0])
     F = _mass_below_edges(P)[r, k] + P[r, k] * frac
@@ -169,12 +113,7 @@ def _cdf_at_rows(P: np.ndarray, e: np.ndarray, z: np.ndarray) -> np.ndarray:
 
 
 def quantiles(probs, edges, qs: float | Sequence[float]) -> np.ndarray:
-    """Quantiles by log-linear interpolation inside the bin where the CDF crosses q.
-
-    Returns shape [N, len(qs)] (or [N] for a scalar q). A quantile that falls in the
-    overflow bin is reported as the cap, so upper quantiles are lower bounds when the
-    predicted overflow mass is large.
-    """
+    """Quantiles by log-linear interpolation inside the bin where the CDF crosses q."""
     e = _check_edges(edges)
     P = _as_probs(probs, e.size)
     scalar = np.ndim(qs) == 0
@@ -183,11 +122,11 @@ def quantiles(probs, edges, qs: float | Sequence[float]) -> np.ndarray:
         raise ValueError("quantile levels must lie in [0, 1]")
     loge = np.log(e)
     cum = np.cumsum(P, axis=1)
-    below = cum - P  # mass strictly below each bin
+    below = cum - P
     r = np.arange(P.shape[0])
     out = np.empty((P.shape[0], q.size))
     for j, qj in enumerate(q):
-        b = np.minimum((cum < qj).sum(axis=1), e.size - 1)  # first bin whose cumulative mass reaches q
+        b = np.minimum((cum < qj).sum(axis=1), e.size - 1)
         frac = np.clip((qj - below[r, b]) / np.maximum(P[r, b], _TINY), 0.0, 1.0)
         bf = np.minimum(b, e.size - 2)
         z = np.exp(loge[bf] + frac * (loge[bf + 1] - loge[bf]))
@@ -196,23 +135,13 @@ def quantiles(probs, edges, qs: float | Sequence[float]) -> np.ndarray:
 
 
 def mean_length(probs, edges, overflow_value: float | None = None) -> np.ndarray:
-    """Predicted mean length sum_b p_b * rep_b, with geometric bin midpoints as representatives.
-
-    The overflow bin is represented by the cap (or `overflow_value`), so whenever overflow
-    mass is positive the mean is a LOWER BOUND on the mean of the uncensored length. The
-    ranking it induces is still monotone in the predicted mass above every threshold.
-    """
+    """Predicted mean length in tokens."""
     e = _check_edges(edges)
     return _as_probs(probs, e.size) @ bin_representatives(e, overflow_value)
 
 
-# --------------------------------------------------------------------------------------
-# Scores: CRPS, coverage, NLL
-# --------------------------------------------------------------------------------------
-
-
 def _crps_grid(e: np.ndarray, cap: float, grid_size: int) -> np.ndarray:
-    """Log-spaced grid on [1, cap], refined with the bin edges so CDF kinks fall on grid points."""
+    """Log-spaced grid on [1, cap] that includes the bin edges."""
     g = np.geomspace(1.0, cap, max(int(grid_size), 2))
     return np.unique(np.concatenate([g, e[(e >= 1.0) & (e <= cap)]]))
 
@@ -227,29 +156,7 @@ def crps(
     reduction: str = "mean",
     chunk_rows: int = _CHUNK_ROWS,
 ):
-    """Continuous ranked probability score on [1, cap], in token units.
-
-        CRPS(F, y) = integral_1^cap (F(z) - 1{z >= y})^2 dz        (Gneiting and Raftery 2007)
-
-    Lower is better; CRPS is a strictly proper scoring rule and, unlike the log score, it
-    is defined for point forecasts too, where it reduces to the absolute error. That makes
-    distribution heads and point regressors (L1, MSE on log length) directly comparable.
-
-    Args:
-        probs_or_point: probabilities [N, n_bins] (rows over `edges`), or point predictions
-            [N] in tokens (F = a step at the prediction; `edges` is then unused).
-        y: observed lengths [N]. Censored rows (flag or y >= cap) only tell us y >= cap, so
-            their indicator is 0 on the whole interval and CRPS = integral of F^2.
-        edges, cap: bin edges and the cap (edges[-1] must equal cap for probabilities).
-        grid_size: points of the log-spaced trapezoid grid (the bin edges are added).
-        reduction: "mean" returns the average over rows, "none" the per-row scores.
-
-    Point predictions are evaluated in closed form, |clip(yhat) - clip(y)| with both clipped
-    to [1, cap] (censored y at cap), which is the exact value of the integral above for a step
-    CDF. Probabilities use the trapezoid rule on the grid; the cell holding y is split at y
-    (with F(y) evaluated exactly), so the indicator jump adds no discretization error and the
-    remaining error comes only from the curvature of F within a cell (well below 0.1%).
-    """
+    """Continuous ranked probability score on [1, cap], in token units."""
     cap = float(cap)
     yv = np.asarray(y, dtype=np.float64).reshape(-1)
     cens = censored_flags(yv, cap, censored)
@@ -277,7 +184,6 @@ def crps(
             ind = (z[None, :] >= ye[:, None]) & ~ce[:, None]
             f = (F - ind) ** 2
             total = (0.5 * (f[:, :-1] + f[:, 1:]) * dz[None, :]).sum(axis=1)
-            # Split the cell [z_i, z_{i+1}) that contains y at y (uncensored rows only).
             i = np.clip(np.searchsorted(z, ye, side="right") - 1, 0, G - 2)
             r = np.arange(P.shape[0])
             Fy = _cdf_at_rows(P, e, ye)
@@ -293,14 +199,7 @@ def crps(
 
 
 def coverage(probs, y, edges, cap: float = 2048, censored=None, level: float | Sequence[float] = 0.9):
-    """Share of observations inside the central interval [q_(0.5 - level/2), q_(0.5 + level/2)].
-
-    A calibrated forecaster covers about `level` of the observations (Gneiting, Balabdaoui
-    and Raftery 2007). A censored observation (only y >= cap is known) counts as inside iff
-    the upper quantile reaches the cap; this is the only decidable case, and it slightly
-    favors intervals that reach the cap when censoring is frequent. Pass a sequence of
-    levels to get one coverage per level (used for calibration curves).
-    """
+    """Share of observations inside the central prediction interval."""
     e = _check_edges(edges)
     yv = np.asarray(y, dtype=np.float64).reshape(-1)
     cens = censored_flags(yv, cap, censored)
@@ -321,12 +220,7 @@ def coverage(probs, y, edges, cap: float = 2048, censored=None, level: float | S
 
 
 def _censored_log_weights(y, cens, e: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Bin index and log weight of the target bin for the censored likelihood.
-
-    Uncensored rows: the observed bin, weight 1. Censored rows with c = min(y, cap): the bin
-    holding c, weighted by the share of that bin at or above c (log-uniform within the
-    bin), plus every bin above it. For c = cap this is exactly the overflow bin.
-    """
+    """Target bin and log weight for the censored likelihood."""
     cap = e[-1]
     c = np.where(cens, np.minimum(y, cap), y)
     b = bin_index(c, e)
@@ -337,12 +231,7 @@ def _censored_log_weights(y, cens, e: np.ndarray) -> tuple[np.ndarray, np.ndarra
 
 
 def censored_nll(probs, y, edges, censored=None, reduction: str = "mean"):
-    """Negative log-likelihood (nats) of the observed bins with right-censoring.
-
-    -[(1 - c) log p_b(y) + c log P(Y >= y)]; for a censored row with y >= cap the second
-    term is log p_overflow. This is the categorical log score over bins, so it is only
-    comparable between models that share the same bins.
-    """
+    """Negative log-likelihood (nats) of the observed bins with right-censoring."""
     e = _check_edges(edges)
     yv = np.asarray(y, dtype=np.float64).reshape(-1)
     cens = censored_flags(yv, e[-1], censored)
@@ -353,7 +242,7 @@ def censored_nll(probs, y, edges, censored=None, reduction: str = "mean"):
         P = _as_probs(pred[s : s + _CHUNK_ROWS], e.size)
         bs, cs = b[s : s + _CHUNK_ROWS], cens[s : s + _CHUNK_ROWS]
         r = np.arange(P.shape[0])
-        above = P[:, ::-1].cumsum(axis=1)[:, ::-1]  # mass of bins >= k
+        above = P[:, ::-1].cumsum(axis=1)[:, ::-1]
         surv_tail = np.where(bs + 1 < e.size, above[r, np.minimum(bs + 1, e.size - 1)], 0.0)
         lik = np.where(cs, np.exp(log_keep[s : s + _CHUNK_ROWS]) * P[r, bs] + surv_tail, P[r, bs])
         out[s : s + _CHUNK_ROWS] = -np.log(np.maximum(lik, 1e-30))
@@ -363,16 +252,7 @@ def censored_nll(probs, y, edges, censored=None, reduction: str = "mean"):
 
 
 def censored_nll_torch(logits, lengths, censored=None, edges=None):
-    """Censored NLL of a binned length head, averaged over the batch (training loss).
-
-        loss = -mean_i [ (1 - c_i) log p_{b(y_i)} + c_i log P(Y >= y_i) ],
-
-    with p = softmax(logits) over len(edges) bins; for censored rows at the cap the survival
-    term is log p_overflow. The loss is computed from log_softmax in float32, so it is safe
-    with fp16/bf16 autocast logits. Bin assignment uses float64 NumPy on the host, identical
-    to the evaluation code; `lengths` and `censored` are expected on the CPU (as delivered by
-    the DataLoader), so this adds no device synchronization.
-    """
+    """Censored NLL of a binned length head, averaged over the batch (training loss)."""
     import torch
     import torch.nn.functional as F
 

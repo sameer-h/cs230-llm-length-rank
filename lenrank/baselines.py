@@ -1,18 +1,7 @@
 """Non-neural reference predictors, fit separately for each answering model.
 
-Example:
     python -m lenrank.baselines --data_dir data/processed --models vicuna-13b koala-13b \
         --methods prompt_len_lr tfidf_ridge random oracle --out_dir results/preds
-
-Each method writes <out_dir>/<method><name_suffix>/{val,test}.parquet and meta.json in the
-same predictions schema as lenrank.train (higher score = longer predicted response).
-
-- prompt_len_lr: ordinary least squares of log(1 + resp_len) on log(1 + prompt_len); the
-  "longer prompt, longer answer" heuristic.
-- tfidf_ridge: TF-IDF word 1-2 grams (sublinear tf) + ridge regression on log(1 + resp_len),
-  a strong bag-of-words baseline for text regression.
-- random: uniform random scores (seeded); a ranking lower bound (tau ~ 0, weighted acc ~ 0.5).
-- oracle: score = true resp_len; the shortest-job-first upper bound.
 """
 from __future__ import annotations
 

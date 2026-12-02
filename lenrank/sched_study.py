@@ -1,36 +1,4 @@
-"""Scheduling experiment: replay the test set through the continuous-batching simulator.
-
-Every test response is one request. A workload is a random order of all test rows with Poisson
-arrivals at a rate that gives the requested load rho = rate * mean service / slots, where a
-request's service is prefill_cost * prompt tokens + response tokens (time is in decode steps).
-Every policy sees the same workload, so differences between policies are paired.
-
-Policies (lower rank runs first; see lenrank.sim.batching):
-
-    fcfs               first come, first served
-    l1                 non-preemptive, shortest L1-predicted length first
-    mean64             non-preemptive, shortest predicted mean of the 64-bin head first
-    l1_preempt         preemptive, L1 prediction minus tokens produced
-    gittins            preemptive Gittins index from the 64-bin distribution of `ours`
-    gittins_<c>charge  the same with another charge for the recompute a preemption causes
-    gittins_<key>      Gittins index from another predictor's distribution
-    fair_S<s>          gittins plus the deadline arrival + s / (1 - rho) * predicted p90 service
-    tie_tau<t>         Zheng et al. (2026): mean + beta * CVaR with waiting-time decay, time constant t
-    ltr_plain          Fu et al. (2024): preemptive by ListMLE score
-    ltr_w<w>_q<q>      the same with the starvation counter (promote after w, for q of service)
-    oracle_sjf/_srpt   true lengths, non-preemptive and preemptive
-
-A challenger that would preempt is charged for the recompute it causes (lenrank.sim.batching):
-"none", "own" (once), "queue" (once per waiting request per slot) or "load" (the queue charge
-times 1 / (1 - rho), which also counts the requests that arrive before the queue drains). The
-request's "charge" (default "load") is used by l1_preempt, gittins*, fair_* and oracle_srpt;
-ltr_* preempts without a charge, as published.
-
-Latency is completion minus arrival, slowdown is latency over the request's own service, and
-length deciles are deciles of service. The fairness line is 1 / (1 - rho), the slowdown every
-request gets under processor sharing on one server. Requests in the first and last tenth of
-each workload are simulated but not measured.
-"""
+"""Scheduling experiment: compare policies on simulated workloads."""
 from __future__ import annotations
 
 import json
@@ -46,19 +14,16 @@ from lenrank.sim import gittins as gt
 
 REQUEST_KEYS = {"study", "runs", "ours", "seeds", "sim_seeds", "loads", "slots", "prefill_cost", "slack",
                 "tie_tau", "ltr"}
-OPTIONAL_KEYS = {"sim_seed_start", "charge"}  # first simulation seed (default 0); main charge (default "load")
+OPTIONAL_KEYS = {"sim_seed_start", "charge"}
 CHARGE_MODES = ("none", "own", "queue", "load")
 CELL = ["rho", "n_slots", "prefill_cost"]
 WORKLOAD = ["train_seed", "sim_seed"]
-TUNED = ("tie", "ltr")  # families reported at their best setting per cell
+TUNED = ("tie", "ltr")
 BASELINE = "l1"
 
 
-# --------------------------------------------------------------------------------------
-# Request and grid
-# --------------------------------------------------------------------------------------
 def build_cells(request: dict) -> list[dict]:
-    """One cell per (load, slots, prefill cost, training seed, simulation seed)."""
+    """One cell per load, slot count, prefill cost and seed."""
     missing, extra = REQUEST_KEYS - set(request), set(request) - REQUEST_KEYS - OPTIONAL_KEYS
     if missing or extra:
         raise ValueError(f"request keys differ: missing={sorted(missing)}, extra={sorted(extra)}")
@@ -85,15 +50,8 @@ def build_cells(request: dict) -> list[dict]:
             for seed in request["seeds"] for sim in range(start, start + int(request["sim_seeds"]))]
 
 
-# --------------------------------------------------------------------------------------
-# Predictions
-# --------------------------------------------------------------------------------------
 def load_predictors(root: str | Path, runs: dict, seed: int) -> dict:
-    """Read each predictor's test predictions for one training seed.
-
-    runs maps a key such as "dist_1x" to a run prefix under `root`; the run directory is
-    <prefix>-s<seed>. All runs must be scored on the same test rows in the same order.
-    """
+    """Read each predictor's test predictions for one training seed."""
     out = {"pred": {}}
     for key, prefix in runs.items():
         run_dir = Path(root) / f"{prefix}-s{seed}"
@@ -117,7 +75,7 @@ def _predictor(head: str, frame: pd.DataFrame, run_dir: Path, meta: dict, shared
         return {"head": "point", "length": np.clip(frame["pred_len"].to_numpy(np.float64), 1.0, cap)}
     if head == "listmle":
         return {"head": "rank", "score": frame["score"].to_numpy(np.float64)}
-    edges = distmod.make_log_bins(cap, int(meta["args"]["n_bins"]))  # every head shares the 64-bin grid
+    edges = distmod.make_log_bins(cap, int(meta["args"]["n_bins"]))
     if head == "dist":
         probs = np.load(run_dir / "test_probs.npy")[first].astype(np.float64)
         mean, q90 = frame["pred_mean"].to_numpy(np.float64), frame["pred_q90"].to_numpy(np.float64)
@@ -142,9 +100,6 @@ def _predictor(head: str, frame: pd.DataFrame, run_dir: Path, meta: dict, shared
     return out
 
 
-# --------------------------------------------------------------------------------------
-# Workload, policies, measurement
-# --------------------------------------------------------------------------------------
 def make_workload(frame: pd.DataFrame, cell: dict) -> dict:
     """Random order of all test rows with Poisson arrivals at the cell's load."""
     n = len(frame)
@@ -228,11 +183,8 @@ def run_cell(preds: dict, cell: dict, request: dict) -> list[dict]:
     return rows
 
 
-# --------------------------------------------------------------------------------------
-# Analysis
-# --------------------------------------------------------------------------------------
 def _tuned(rows: pd.DataFrame) -> pd.DataFrame:
-    """Replace each tuned family by its best setting (lowest mean latency) in every cell."""
+    """Keep the best setting of each tuned policy in every cell."""
     family = rows["policy"].str.extract(r"^(%s)_" % "|".join(TUNED))[0]
     keep = [rows[family.isna()].assign(setting="")]
     for name in TUNED:
@@ -247,7 +199,7 @@ def _tuned(rows: pd.DataFrame) -> pd.DataFrame:
 
 
 def analyze(rows: pd.DataFrame, out_dir: str | Path, n_boot: int = 10_000, seed: int = 0) -> dict:
-    """Write rows.csv (raw), summary.csv / summary.md (cell means) and paired.csv (vs L1 ordering)."""
+    """Write the result tables and the comparison against L1 ordering."""
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     rows.to_csv(out_dir / "rows.csv", index=False)

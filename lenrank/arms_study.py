@@ -1,34 +1,5 @@
 """Compare the equal-budget training arms (1x / 4x / 20x) across heads and seeds.
 
-Reads the runs of one or more studies, <runs_dir>/<head>-<arm>-s<seed>/ (e.g. dist-4x-s1), each
-written by lenrank.train --select_best val_crps, and scores them on the shared test set
-(1,000 prompts x 20 answers). Outputs in <out_dir>:
-
-    per_run.csv       one row per run: the lenrank.eval_dist metrics plus tail metrics and the
-                      epoch that validation selected
-    summary.csv/.md   mean and standard deviation over seeds for every (head, arm)
-    pairwise.csv      paired differences between arms (same head) and between heads (same arm)
-                      with bootstrap confidence intervals
-    val_history.csv   validation CRPS after every epoch of every run
-    study_meta.json   what was compared and how
-
-Tail metrics. The scheduler uses upper quantiles, so besides CRPS we report the pinball
-(quantile) loss of the predicted median, 90th and 95th percentile (Koenker and Bassett,
-"Regression Quantiles", Econometrica 1978), and the share of answers at or below the predicted
-90th / 95th percentile, which a calibrated model puts at 0.90 / 0.95. Predicted quantiles are
-clipped to [1, cap] and capped answers count as the cap, the convention CRPS uses here; a
-capped answer is "at or below" a quantile only when that quantile reaches the cap. A point
-forecast (L1) uses its one prediction for every quantile. The TIE baseline (head "tie",
-lenrank.logt) predicts a log-t distribution and is scored like the other distributions.
-
-Paired bootstrap. Every run is scored on the same test prompts, so two settings are compared
-on per-prompt mean scores. Each replicate resamples the test prompts (shared by both sides)
-and, independently for each side, its seeds, both with replacement (Efron and Tibshirani, "An
-Introduction to the Bootstrap", 1993, ch. 16 for the paired case). The interval is the
-2.5% to 97.5% range of the replicated differences. With three seeds the seed component is
-rough and somewhat too small; the per-seed numbers in per_run.csv show the seed spread itself.
-
-CLI:
     python -m lenrank.arms_study --runs_dir results/arm_runs/study --out_dir results/arm_study
 """
 from __future__ import annotations
@@ -56,7 +27,7 @@ HEAD_ORDER = ("dist", "gaussian", "tie", "l1")
 
 
 def run_id(head: str, arm: str, seed: int) -> str:
-    """arm is 'arm_4x' or '4x'."""
+    """Name of a run, e.g. dist-4x-s0."""
     return f"{head}-{arm.removeprefix('arm_')}-s{int(seed)}"
 
 
@@ -70,13 +41,13 @@ def arm_key(arm: str) -> int:
 
 
 def pinball(y, q_pred, level: float) -> np.ndarray:
-    """Per-row pinball loss of the predicted level quantile: max(level * d, (level - 1) * d), d = y - q."""
+    """Per-row pinball loss of the predicted level quantile."""
     d = np.asarray(y, dtype=np.float64) - np.asarray(q_pred, dtype=np.float64)
     return np.maximum(level * d, (level - 1.0) * d)
 
 
 def quantile_predictions(r: dict, cap: float, levels=QUANTILE_LEVELS) -> np.ndarray:
-    """Predicted quantiles [N, len(levels)] of a loaded run (see lenrank.eval_dist.load_run), in [1, cap]."""
+    """Predicted quantiles of a loaded run, clipped to [1, cap]."""
     df, kind = r["df"], r["kind"]
     levels = list(levels)
     if kind == "dist":
@@ -108,7 +79,7 @@ def per_row_crps(r: dict, cap: float) -> np.ndarray:
 
 
 def score_run(r: dict, cap: float) -> tuple[dict, pd.DataFrame]:
-    """Metrics row of one run and its per-prompt mean scores (index: prompt_hash, sorted)."""
+    """Metrics for one run, plus its per-prompt scores."""
     df = r["df"]
     if "prompt_hash" not in df.columns:
         raise ValueError(f"run {r['run']} has no prompt_hash column")
@@ -129,12 +100,7 @@ def score_run(r: dict, cap: float) -> tuple[dict, pd.DataFrame]:
 
 
 def paired_bootstrap(a, b, n_boot: int = 10_000, seed: int = 0, chunk: int = 500) -> dict:
-    """Difference mean(a) - mean(b) of per-prompt scores with a bootstrap interval.
-
-    a: [S_a, P] and b: [S_b, P], one row per seed and one column per test prompt (the same
-    prompts in the same order on both sides). Each replicate draws P prompts, used for both
-    sides, and S_a / S_b seeds, all with replacement.
-    """
+    """Difference mean(a) - mean(b) of per-prompt scores with a bootstrap interval."""
     a, b = np.atleast_2d(np.asarray(a, np.float64)), np.atleast_2d(np.asarray(b, np.float64))
     if a.shape[1] != b.shape[1]:
         raise ValueError("both sides need the same prompts")
@@ -192,7 +158,7 @@ def summary_markdown(summary: pd.DataFrame) -> str:
 
 
 def analyze(runs_dir, out_dir: str | Path, cap: float = 2048, n_boot: int = 10_000, seed: int = 0) -> dict:
-    """runs_dir: one directory of runs or several (run names must then be unique across them)."""
+    """Score every finished run and write the comparison tables."""
     dirs = [Path(runs_dir)] if isinstance(runs_dir, (str, Path)) else [Path(d) for d in runs_dir]
     out = Path(out_dir)
     where = {}
@@ -281,13 +247,7 @@ def analyze(runs_dir, out_dir: str | Path, cap: float = 2048, n_boot: int = 10_0
 
 
 def diagnostics(runs_dir, arms_dir: str | Path, out_dir: str | Path, cap: float = 2048, n_bins: int = 64) -> dict:
-    """Tables behind the diagnostic figures (scripts/figures/run_diagnostics.py).
-
-    train_loss.csv: mean logged training loss of every run in each epoch (each head in its own
-    units). lengths.csv: how many responses of each training arm, of validation and of test fall
-    in each of the n_bins log-spaced length bins. length_stats.csv: size and quantiles of the same
-    splits. Validation and test are read from the first arm (they are the same in every arm).
-    """
+    """Write the tables used by the diagnostic figures."""
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     loss = []
