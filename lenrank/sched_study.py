@@ -79,7 +79,7 @@ def _predictor(head: str, frame: pd.DataFrame, run_dir: Path, meta: dict, shared
     if head == "dist":
         probs = np.load(run_dir / "test_probs.npy")[first].astype(np.float64)
         mean, q90 = frame["pred_mean"].to_numpy(np.float64), frame["pred_q90"].to_numpy(np.float64)
-    elif head == "gaussian":
+    elif head in ("gaussian", "gaussian_censored"):
         probs = gt.gaussian_bin_probs(frame["pred_mean"].to_numpy()[first], frame["pred_sigma"].to_numpy()[first], edges)
         mean, q90 = frame["score"].to_numpy(np.float64), frame["pred_q90"].to_numpy(np.float64)
     elif head == "tie":
@@ -87,7 +87,7 @@ def _predictor(head: str, frame: pd.DataFrame, run_dir: Path, meta: dict, shared
         probs = gt.logt_bin_probs(mu, sigma, edges)
         m, cvar = gt.logt_mean_cvar(mu, sigma, cap)
         mean, q90 = m[prompt], logt.quantiles(mu, sigma, [0.9])[:, 0][prompt]
-    elif head == "lognormal":
+    elif head in ("lognormal", "lognormal_censored"):
         mu, sigma = (frame[c].to_numpy(np.float64)[first] for c in ("pred_lognormal_mu", "pred_lognormal_sigma"))
         probs = gt.lognormal_bin_probs(mu, sigma, edges)
         mean, q90 = frame["pred_mean"].to_numpy(np.float64), frame["pred_q90"].to_numpy(np.float64)
