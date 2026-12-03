@@ -180,3 +180,19 @@ def test_lognormal_predictions_become_a_gittins_table(study):
     assert pred["q90"] == pytest.approx(np.clip(frame["pred_q90"], 1, CAP))
     lat = rows.groupby("policy")["mean_latency"].mean()
     assert lat["gittins_lognormal_1x"] < lat["fcfs"]
+
+
+@pytest.mark.parametrize("plain", ["gaussian", "lognormal"])
+def test_cap_aware_heads_are_read_like_the_plain_ones(study, tmp_path, plain):
+    root = study[0]
+    for name in ("dist-1x-s0", f"{plain}-1x-s0"):
+        (tmp_path / name).symlink_to(root / name)
+    run = tmp_path / f"{plain}_censored-1x-s0"
+    run.mkdir()
+    (run / "test.parquet").symlink_to(root / f"{plain}-1x-s0" / "test.parquet")
+    meta = json.loads((root / f"{plain}-1x-s0" / "meta.json").read_text())
+    (run / "meta.json").write_text(json.dumps({**meta, "loss": f"{plain}_censored"}))
+    runs = {"dist_1x": "dist-1x", "plain": f"{plain}-1x", "capped": f"{plain}_censored-1x"}
+    pred = ss.load_predictors(tmp_path, runs, 0)["pred"]
+    assert pred["capped"]["table"].tail == pytest.approx(pred["plain"]["table"].tail)
+    assert pred["capped"]["mean"] == pytest.approx(pred["plain"]["mean"])
