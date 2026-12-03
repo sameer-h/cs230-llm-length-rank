@@ -1,0 +1,21 @@
+{
+  "study": "lognormal-arms-v1-10ep",
+  "heads": ["lognormal"],
+  "arms": ["1x", "4x", "20x"],
+  "seeds": [0, 1, 2],
+  "epochs": 10,
+  "patience": 10,
+  "max_train": null,
+  "arms_name": "qwen_arms_v1",
+  "include": [],
+  "reference_pr": "https://github.com/sameer-h/cs230-llm-length-rank/pull/1",
+  "data_sha256": {
+    "train": {
+      "arm_1x": "fda6aeceee0c3a647ac866a52663fea493c3ca8a3dd8c45a17376e312db33abc",
+      "arm_4x": "6782c8645e15d570fa49b11ab536cc8d51cae48ad7052a611741d2141426d904",
+      "arm_20x": "ce7213206b9ebb94bcadb8912ecf3620b9895c0b06bb75ad4fa16c09d44d8a1f"
+    },
+    "val": "2911f1735175e14a466e8109c1a0c19f31737721869a2f893a651c8aa9e535c4",
+    "test": "4ad740705018548102532d4fe91ac46652a3609e72f6b1355cd682fc38a7033a"
+  }
+}

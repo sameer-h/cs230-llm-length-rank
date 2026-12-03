@@ -31,6 +31,7 @@ from __future__ import annotations
 from typing import Sequence
 
 import numpy as np
+from scipy.integrate import trapezoid
 
 __all__ = [
     "make_log_bins",
@@ -215,6 +216,33 @@ def _crps_grid(e: np.ndarray, cap: float, grid_size: int) -> np.ndarray:
     """Log-spaced grid on [1, cap], refined with the bin edges so CDF kinks fall on grid points."""
     g = np.geomspace(1.0, cap, max(int(grid_size), 2))
     return np.unique(np.concatenate([g, e[(e >= 1.0) & (e <= cap)]]))
+
+
+def _crps_cdf(y, cap, censored, cdf_grid, cdf_rows, grid_size=2048, extra_edges=()):
+    """Bounded CRPS of a continuous CDF; callbacks accept a row slice and evaluation points."""
+    if not np.isfinite(cap) or cap <= 1 or grid_size < 2:
+        raise ValueError("CRPS cap must exceed one and grid_size must be at least two")
+    y = np.asarray(y, np.float64).reshape(-1)
+    cens = censored_flags(y, cap, censored)
+    y = np.where(cens, cap, np.clip(y, 1, cap))
+    grid = _crps_grid(np.asarray(extra_edges, np.float64), cap, grid_size)
+    result = np.empty(len(y))
+    for start in range(0, len(y), 512):
+        s = slice(start, start + 512)
+        cdf = cdf_grid(s, grid)
+        target = ((grid[None, :] >= y[s, None]) & ~cens[s, None]).astype(float)
+        squared = (cdf - target) ** 2
+        total = trapezoid(squared, grid, axis=1)
+        # Split the observation cell so its indicator jump is integrated exactly.
+        index = np.clip(np.searchsorted(grid, y[s], side="right") - 1, 0, len(grid) - 2)
+        r = np.arange(len(index))
+        fy = cdf_rows(s, y[s])
+        zl, zr = grid[index], grid[index + 1]
+        split = 0.5 * (y[s] - zl) * (squared[r, index] + fy**2)
+        split += 0.5 * (zr - y[s]) * ((fy - 1)**2 + squared[r, index + 1])
+        naive = 0.5 * (zr - zl) * (squared[r, index] + squared[r, index + 1])
+        result[s] = total + np.where(cens[s], 0, split - naive)
+    return result
 
 
 def crps(

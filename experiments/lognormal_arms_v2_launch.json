@@ -1,0 +1,23 @@
+{
+  "study": "lognormal-arms-v2-10ep-capcrps",
+  "heads": ["lognormal"],
+  "arms": ["1x", "4x", "20x"],
+  "seeds": [0, 1, 2],
+  "epochs": 10,
+  "patience": 10,
+  "max_train": null,
+  "arms_name": "qwen_arms_v2",
+  "evaluation_policy": "cap_aware",
+  "gpu": "A10",
+  "include": [],
+  "reference_pr": "https://github.com/sameer-h/cs230-llm-length-rank/pull/1",
+  "data_sha256": {
+    "train": {
+      "arm_1x": "be08aaab4448d478aa93699bc9035e8cadd24ea50e15c7051af98e8370704afd",
+      "arm_4x": "cea061e6ddab51486adff1a6e0f1b6c31f278ed462c1428379cbb2e866987ef9",
+      "arm_20x": "c69dd2253c2a69344d32a553916a35ab6683e81818f90f2f1c21f6c59e06dc00"
+    },
+    "val": "2911f1735175e14a466e8109c1a0c19f31737721869a2f893a651c8aa9e535c4",
+    "test": "4ad740705018548102532d4fe91ac46652a3609e72f6b1355cd682fc38a7033a"
+  }
+}

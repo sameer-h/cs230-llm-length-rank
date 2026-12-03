@@ -20,6 +20,8 @@ clipped to [1, cap] and capped answers count as the cap, the convention CRPS use
 capped answer is "at or below" a quantile only when that quantile reaches the cap. A point
 forecast (L1) uses its one prediction for every quantile. The TIE baseline (head "tie",
 lenrank.logt) predicts a log-t distribution and is scored like the other distributions.
+Log-normal runs instead use exact observations, raw quantiles and full-support CRPS;
+mixing these with historical cap-aware runs is rejected.
 
 Paired bootstrap. Every run is scored on the same test prompts, so two settings are compared
 on per-prompt mean scores. Each replicate resamples the test prompts (shared by both sides)
@@ -46,6 +48,7 @@ from lenrank import dist as D
 from lenrank import eval_dist as E
 from lenrank import gaussian as G
 from lenrank import logt as T
+from lenrank import lognormal as N
 
 RUN_ID = re.compile(r"^(?P<head>[a-z0-9_]+)-(?P<arm>\d+x)-s(?P<seed>\d+)$")
 QUANTILE_LEVELS = (0.5, 0.9, 0.95)
@@ -76,10 +79,15 @@ def pinball(y, q_pred, level: float) -> np.ndarray:
 
 
 def quantile_predictions(r: dict, cap: float, levels=QUANTILE_LEVELS) -> np.ndarray:
-    """Predicted quantiles [N, len(levels)] of a loaded run (see lenrank.eval_dist.load_run), in [1, cap]."""
+    """Raw quantiles for full-support runs; otherwise quantiles of capped service length."""
     df, kind = r["df"], r["kind"]
     levels = list(levels)
-    if kind == "dist":
+    if kind == "lognormal":
+        q = N.quantiles(df["pred_lognormal_mu"].to_numpy(np.float64),
+                        df["pred_lognormal_sigma"].to_numpy(np.float64), levels)
+        if E.evaluation_policy(r) == N.POLICY:
+            return q
+    elif kind == "dist":
         q = D.quantiles(r["probs"], r["edges"], levels)
     elif kind == "gaussian":
         q = G.quantiles(df["pred_mean"].to_numpy(np.float64), df["pred_sigma"].to_numpy(np.float64), levels)
@@ -96,6 +104,10 @@ def per_row_crps(r: dict, cap: float) -> np.ndarray:
     df, kind = r["df"], r["kind"]
     y = df["resp_len"].to_numpy(np.float64)
     cens = D.censored_flags(y, cap, df["censored"].to_numpy() if "censored" in df.columns else None)
+    if kind == "lognormal":
+        return N.crps(df["pred_lognormal_mu"].to_numpy(np.float64),
+                      df["pred_lognormal_sigma"].to_numpy(np.float64), y,
+                      cap=cap if E.evaluation_policy(r) == N.CAP_POLICY else None, censored=cens)
     if kind == "dist":
         return D.crps(r["probs"], y, r["edges"], cap, cens, reduction="none")
     if kind == "gaussian":
@@ -115,7 +127,8 @@ def score_run(r: dict, cap: float) -> tuple[dict, pd.DataFrame]:
     row, _ = E.evaluate_run(r, cap, E.DEFAULT_LEVELS)
     y = df["resp_len"].to_numpy(np.float64)
     cens = D.censored_flags(y, cap, df["censored"].to_numpy() if "censored" in df.columns else None)
-    y_eff = np.where(cens, cap, np.clip(y, 1.0, cap))
+    exact = E.evaluation_policy(r) == N.POLICY
+    y_eff = y if exact else np.where(cens, cap, np.clip(y, 1.0, cap))
     q = quantile_predictions(r, cap)
     rows = pd.DataFrame({"prompt_hash": df["prompt_hash"].to_numpy(), "crps": per_row_crps(r, cap)})
     for j, level in enumerate(QUANTILE_LEVELS):
@@ -123,7 +136,7 @@ def score_run(r: dict, cap: float) -> tuple[dict, pd.DataFrame]:
         rows[name] = pinball(y_eff, q[:, j], level)
         row[name] = float(rows[name].mean())
         if level > 0.5:
-            below = np.where(cens, q[:, j] >= cap, y_eff <= q[:, j])
+            below = y <= q[:, j] if exact else np.where(cens, q[:, j] >= cap, y_eff <= q[:, j])
             row[f"below_q{round(100 * level):d}"] = float(below.mean()) if r["kind"] != "point" else float("nan")
     return row, rows.groupby("prompt_hash", sort=True)[list(PROMPT_METRICS)].mean()
 
@@ -183,6 +196,8 @@ def summary_markdown(summary: pd.DataFrame) -> str:
             ("coverage_90", "90% cov. (%)", 1, 100.0), ("coverage_50", "50% cov. (%)", 1, 100.0),
             ("below_q90", "at or below p90 (%)", 1, 100.0), ("kendall_tau_b", "Kendall tau_b", 3, 1.0),
             ("selected_epoch", "epoch", 1, 1.0)]
+    if "nll_mean" in summary.columns:
+        cols.insert(1, ("nll", "NLL (no constant)", 3, 1.0))
     lines = ["| head | arm | seeds | " + " | ".join(c[1] for c in cols) + " |",
              "| --- | --- | --- | " + " | ".join("---" for _ in cols) + " |"]
     for _, s in summary.iterrows():
@@ -208,8 +223,13 @@ def analyze(runs_dir, out_dir: str | Path, cap: float = 2048, n_boot: int = 10_0
     out.mkdir(parents=True, exist_ok=True)
 
     per_run, prompts, histories, reference = [], {}, [], None
+    policy = None
     for name, info in found:
         r = E.load_run(where[name], name, "test", None, None, cap)
+        current_policy = E.evaluation_policy(r)
+        if policy is not None and current_policy != policy:
+            raise ValueError("cannot compare full-support exact-observation metrics with cap-aware metrics")
+        policy = current_policy
         ids = r["df"]["conversation_id"].to_numpy()
         if reference is None:
             reference = ids
@@ -236,7 +256,8 @@ def analyze(runs_dir, out_dir: str | Path, cap: float = 2048, n_boot: int = 10_0
     groups = []
     for (head, arm), g in per_run.groupby(["head", "arm"], sort=False):
         row = {"head": head, "arm": arm, "n_seeds": len(g), "seeds": " ".join(map(str, g["seed"]))}
-        for k in SUMMARY_METRICS:
+        metrics = (*SUMMARY_METRICS, "nll") if head == "lognormal" else SUMMARY_METRICS
+        for k in metrics:
             v = pd.to_numeric(g[k], errors="coerce").to_numpy(np.float64)
             row[f"{k}_mean"] = float(np.nanmean(v)) if np.isfinite(v).any() else float("nan")
             row[f"{k}_sd"] = float(np.nanstd(v, ddof=1)) if np.isfinite(v).sum() > 1 else float("nan")
@@ -273,7 +294,7 @@ def analyze(runs_dir, out_dir: str | Path, cap: float = 2048, n_boot: int = 10_0
             "n_test_rows": int(len(reference)), "n_test_prompts": int(len(index)), "n_boot": n_boot, "bootstrap_seed": seed,
             "difference": "a minus b; negative means a has the lower (better) loss",
             "bootstrap": "test prompts resampled jointly for both sides, seeds resampled within each side",
-            "quantile_levels": list(QUANTILE_LEVELS)}
+            "quantile_levels": list(QUANTILE_LEVELS), "evaluation_policy": policy}
     (out / "study_meta.json").write_text(json.dumps(meta, indent=2))
     print(summary_markdown(summary))
     print(f"[arms_study] wrote {out}")

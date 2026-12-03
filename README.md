@@ -302,6 +302,56 @@ capped responses with red crosses. The 1x panels have just one response, so thei
 boxes do not imply low uncertainty. Arms reuse responses and are not independent samples;
 cap-hit lengths are lower bounds, not uncensored response lengths.
 
+The [distribution experiment notes](experiments/response-length-distributions.md) record
+the decision to ignore the upper cap in the initial family-fitting experiment, its
+limitations, descriptive results, and the planned consolidation with the ablation log.
+
+## Log-normal neural experiment
+
+`--loss lognormal` predicts the location and standard deviation of natural-log length.
+It minimizes uncensored token-space NLL (including the log-length Jacobian, omitting only
+the common Gaussian normalization constant). All lengths, including 2,048-token responses,
+are exact observations. Exported predictions and quantiles are not clipped. By default,
+validation selects the best epoch by analytic full-support CRPS. Opt into
+`--lognormal_eval_policy cap_aware` to select and evaluate with CRPS integrated over
+[1, 2048], using the historical censor-flag convention. This does not change the
+uncensored likelihood or add a model. Coverage and tail diagnostics follow the selected
+evaluation policy; mixed full-support/cap-aware comparisons are rejected.
+
+The manual-only study uses the exact prepared data fingerprints and common settings from
+[PR #1](https://github.com/sameer-h/cs230-llm-length-rank/pull/1), with 1x/4x/20x arms,
+seeds 0/1/2, and ten epochs per run. It retains every completed epoch, the selected model,
+and resumable state. The original launch request and GitHub workflow are unchanged.
+
+```bash
+# Validate and print only: no remote calls.
+python -m scripts.modal_lognormal_study --request experiments/lognormal_arms_launch.json
+# Explicitly launch nine T4 runs, detached.
+python -m scripts.modal_lognormal_study --request experiments/lognormal_arms_launch.json --launch
+```
+
+The separate `experiments/lognormal_arms_v2_launch.json` request uses the larger v2
+dataset (160,000 training responses per arm), the same validation/test splits, capped
+CRPS selection, and nine A10 runs (three arms, seeds 0/1/2, ten epochs):
+
+```bash
+python -m scripts.modal_lognormal_study --request experiments/lognormal_arms_v2_launch.json
+python -m scripts.modal_lognormal_study --request experiments/lognormal_arms_v2_launch.json --launch
+```
+
+The launch receipt is `results/arm_studies/<study>/launch.json`. On `lenrank-qwen-data`,
+`arm_studies/<study>/` holds status, request, exact source snapshot (`source.zip`) and final
+analysis; `arm_runs/<study>/lognormal-<arm>-s<seed>/` holds predictions, logs, selected
+`model.pt`, `training_checkpoint.pt`, and `epochs/epoch-NNNN/model.pt`. Snapshot storage
+and all requested data fingerprints are checked before GPU workers start. Do not resubmit
+while an earlier attempt is active.
+
+Saved selected/epoch models support explicit-split inference without overwriting outputs:
+
+```bash
+python -m lenrank.predict_parametric --run_dir RUN_OR_EPOCH_DIR --data_dir ARM_DIR --split test
+```
+
 ## Data schema
 
 - `data/processed/{train,val,test}.parquet`: `conversation_id`, `model`, `prompt`, `prompt_hash`,

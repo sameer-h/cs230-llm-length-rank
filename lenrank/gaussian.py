@@ -5,9 +5,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from scipy.special import ndtr, ndtri
-from scipy.integrate import trapezoid
-
-from lenrank.dist import censored_flags
+from lenrank.dist import censored_flags, _crps_cdf
 
 
 def parameters(out: torch.Tensor, scale: float, sigma_floor: float) -> torch.Tensor:
@@ -65,26 +63,9 @@ def crps(mean, sigma, y, cap, censored=None, grid_size=2048):
     y = np.asarray(y, dtype=np.float64).reshape(-1)
     if y.shape != mean.shape:
         raise ValueError("lengths and predictions differ in length")
-    cens = censored_flags(y, cap, censored)
-    y = np.where(cens, cap, np.clip(y, 1, cap))
-    grid = np.geomspace(1, cap, grid_size)
-    result = np.empty(len(y))
-    for start in range(0, len(y), 512):
-        s = slice(start, start + 512)
-        cdf = ndtr((grid[None, :] - mean[s, None]) / sigma[s, None])
-        target = ((grid[None, :] >= y[s, None]) & ~cens[s, None]).astype(float)
-        squared = (cdf - target) ** 2
-        total = trapezoid(squared, grid, axis=1)
-        # Split the grid cell at the observation to avoid approximating the target jump.
-        index = np.clip(np.searchsorted(grid, y[s], side="right") - 1, 0, len(grid) - 2)
-        r = np.arange(len(index))
-        fy = ndtr((y[s] - mean[s]) / sigma[s])
-        zl, zr = grid[index], grid[index + 1]
-        split = 0.5 * (y[s] - zl) * (squared[r, index] + fy**2)
-        split += 0.5 * (zr - y[s]) * ((fy - 1)**2 + squared[r, index + 1])
-        naive = 0.5 * (zr - zl) * (squared[r, index] + squared[r, index + 1])
-        result[s] = total + np.where(cens[s], 0, split - naive)
-    return result
+    return _crps_cdf(y, cap, censored,
+                     lambda s, z: ndtr((z[None, :] - mean[s, None]) / sigma[s, None]),
+                     lambda s, z: ndtr((z - mean[s]) / sigma[s]), grid_size)
 
 
 def coverage(mean, sigma, y, cap, censored, levels):
