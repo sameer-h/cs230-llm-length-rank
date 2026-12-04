@@ -229,6 +229,118 @@ likelihood; the initial experiment does not use it. Other possible variations in
 the arm, seed, pooling, batch size, learning rate and epochs. Tune on validation, not test.
 The normal distribution permits negative lengths, and treating cap-hit lengths as exact can
 bias estimates; these limitations should be considered when interpreting results.
+The opt-in censored variants below address the upper-cap likelihood without changing
+these original Gaussian runs.
+
+### Cap-aware Gaussian and log-normal experiments
+
+`--loss gaussian_censored` and `--loss lognormal_censored` train with a **right-censored
+likelihood**, not a distribution truncated and renormalized below 2,048. A completed
+response contributes its density; a cap hit contributes the probability of reaching the
+cap. Existing `--loss gaussian` behavior and its NLL convention remain unchanged.
+
+For cap $C=2048$, let $d_i$ indicate censoring and $t_i=\min(\max(y_i,1),C)$.
+An explicit censoring flag below the cap uses that observed threshold, not $C$.
+Flags are combined with $y_i \ge C$; nonfinite labels and malformed flags are rejected.
+Both heads use a positive softplus scale with a floor. The objectives include the full
+density normalization, and the log-normal includes the Jacobian:
+
+$$
+\mathcal L_G=\frac1N\sum_i\left[
+(1-d_i)\left(\log\sigma_i+\tfrac12\log(2\pi)
++\frac{(t_i-\mu_i)^2}{2\sigma_i^2}\right)
+-d_i\log\Phi\left(\frac{\mu_i-t_i}{\sigma_i}\right)\right].
+$$
+
+$$
+\mathcal L_{LN}=\frac1N\sum_i\left[
+(1-d_i)\left(\log t_i+\log\sigma_i+\tfrac12\log(2\pi)
++\frac{(\log t_i-\mu_i)^2}{2\sigma_i^2}\right)
+-d_i\log\Phi\left(\frac{\mu_i-\log t_i}{\sigma_i}\right)\right].
+$$
+
+Gaussian parameters are in tokens; log-normal parameters are in natural-log tokens.
+Log survival is evaluated stably, including a float32 far-tail expansion to avoid
+overflow/vanishing gradients in older PyTorch versions. These continuous mixed
+density/survival NLLs must not be compared numerically with categorical NLL or the old
+constant-free Gaussian/log-normal scores.
+
+For predictions and scheduling use $Y=\min(\max(X,1),C)$: **all upper-tail probability
+is retained at the cap**, not discarded. Scores are $E[Y]$, and exported quantiles are
+clipped to `[1, C]`. The Gaussian can still put latent mass below zero; lower clipping
+is preserved rather than introducing a lower-truncated model. CRPS and coverage retain
+the repository's capped evaluation convention; censored interval coverage is not a
+claim about fully observed latent lengths.
+
+`experiments/cap_train.json` specifies six runs on the existing **160,000-row v2 1x arm**,
+seeds 0/1/2 for each head. Settings were verified against the saved Modal reference specs:
+Gaussian uses 6 epochs/patience 3; log-normal uses 10 epochs/patience 10. Both select by
+validation CRPS. The log-normal parameterization, initialization, numerical validation, and capped-CRPS
+integration grid are based on the uncensored implementation merged into `main` at
+`894bcfa`. The original `--loss lognormal` behavior and full-support evaluation remain
+available; `lognormal_censored` changes its likelihood and capped summaries, not the
+encoder architecture. Metadata records that basis revision. The request pins the
+encoder revision and train/validation/test SHA-256s. The launcher checks those hashes,
+160,000/4,000/20,000 split sizes, prompt disjointness, and each seed's saved baseline
+settings before submitting training. It does not generate data or adopt the partner
+branch's study coordinator or Actions workflows.
+
+```bash
+# Inspect data/reference compatibility without starting training.
+python -m scripts.modal_cap_experiments inspect
+# Submit six independent, detached A10G jobs (or select --head and --seed).
+python -m scripts.modal_cap_experiments train --receipt /path/to/cap-launch.json
+# Relaunch only the three log-normal seeds under a fresh namespace after a code change.
+python -m scripts.modal_cap_experiments train --head lognormal_censored \
+  --study cap-aware-v2-lognormal-main-20261202 --receipt /path/to/lognormal-launch.json
+```
+
+Outputs are under `arm_runs/cap-aware-v2-20261202/<head>-1x-s<seed>/` on
+`lenrank-qwen-data`: source snapshot, input/reference provenance, status, per-epoch
+validation logs, resumable checkpoint, selected `model.pt`, predictions, and metrics.
+The run refuses to overwrite an existing directory. If an interrupted training worker
+has stopped, the same command with `--resume --head HEAD --seed SEED` restores its last
+completed epoch; use the recorded source snapshot, not modified code.
+
+Training and scheduling are separate. Training selects using validation, then writes
+held-out predictions once from that selected checkpoint; it does not run queue simulations.
+For local training use `python -m lenrank.train` with either new loss and
+`--select_best val_crps`; selected checkpoints are retained even without `--save_model`.
+To produce predictions separately, `lenrank.predict_gaussian` also supports both new
+heads and checks input fingerprints before inference:
+
+```bash
+python -m lenrank.predict_gaussian --run_dir RUN_DIR --data_dir data/qwen_arms_v2/arm_1x --split test
+```
+
+It refuses to overwrite predictions. `lenrank.eval_dist` and `lenrank.arms_study` can
+score both new heads and keep legacy Gaussian NLL conventions explicit.
+
+After predictions are available, run just the two new predictors through the partner's
+continuous-batching Gittins scheduler, independently of training:
+
+```bash
+# Local copy of the saved prediction folders, or an accessible mounted Volume.
+python -m lenrank.sched_study --request experiments/cap_sched.json \
+  --root /path/to/arm_runs --out_dir /path/to/new-scheduler-results
+# The same explicit scheduling-only stage on Modal:
+python -m scripts.modal_cap_experiments schedule --request experiments/cap_sched.json \
+  --policies gittins --output cap-new-only
+```
+
+The request preserves the reference scheduler grid: training seeds 0/1/2, five simulation
+seeds starting at 100, loads 0.5/0.7/0.8/0.9/0.95, 1/8 slots, prefill cost 0.015, and queue
+recompute charging. By default it runs only the two new model-derived Gittins policies,
+not old predictors, FCFS, or oracles. `--models` can select an individual predictor locally;
+`--policies` explicitly selects other policy families.
+
+Existing policies **do not need to be rerun** if their saved rows come from the same
+workloads and simulator semantics. Standalone outputs include workload/implementation
+provenance and predictor hashes. Combine compatible baseline outputs using local
+`--reuse PATH` or Modal `--reuse OUTPUT_NAME`; `--combine-only` is available locally.
+Raw partner cell caches lack sufficient provenance and are rejected rather than
+silently treated as compatible. In that case run only the baseline policies needed for
+comparison once under this command. New outputs never overwrite old results.
 
 ### Comparing Gaussian arms
 

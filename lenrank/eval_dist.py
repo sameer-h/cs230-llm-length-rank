@@ -43,8 +43,8 @@ from scipy.special import ndtr
 
 from lenrank import dist as D
 from lenrank import gaussian as G
+from lenrank import lognormal as LN
 from lenrank import logt as T
-from lenrank import lognormal as N
 from lenrank.evaluate import DISPLAY as _BASE_DISPLAY
 from lenrank.evaluate import PALETTE
 
@@ -135,12 +135,18 @@ def load_run(preds_dir: Path, run: str, split: str, data_dir: Path | None, model
                                              else ("logt" if {"pred_logt_mu", "pred_logt_sigma"} <= set(df.columns)
                                                    else ("point" if "pred_len" in df.columns else "rank")))
     if {"pred_lognormal_mu", "pred_lognormal_sigma"} <= set(df.columns):
-        if probs is not None or meta.get("evaluation_policy") not in N.EVALUATION_POLICIES:
+        if probs is not None or (meta.get("loss") != "lognormal_censored"
+                                 and meta.get("evaluation_policy") not in LN.EVALUATION_POLICIES):
             raise ValueError(f"run {run}: inconsistent lognormal prediction/evaluation policy")
-        if meta["evaluation_policy"] == N.CAP_POLICY and (
+        if meta.get("evaluation_policy") == LN.CAP_POLICY and (
                 meta.get("cap") is None or not np.isclose(float(meta["cap"]), cap)):
             raise ValueError(f"run {run}: cap-aware CRPS requires the saved cap, not --cap {cap:g}")
         kind = "lognormal"
+    if meta.get("loss") in ("gaussian_censored", "lognormal_censored"):
+        run_cap = meta.get("cap", meta.get("args", {}).get("cap"))
+        if run_cap is None or float(run_cap) != cap:
+            raise ValueError(f"run {run}: cap differs from the censored model's training cap")
+        G.observations(df["resp_len"], cap, df["censored"] if "censored" in df else None)
     edges = None
     if kind == "dist":
         run_cap = float(meta.get("cap", cap))
@@ -156,10 +162,10 @@ def load_run(preds_dir: Path, run: str, split: str, data_dir: Path | None, model
 
 
 def evaluation_policy(r: dict) -> str:
-    if r["kind"] != "lognormal":
-        return "cap_aware"
-    policy = r.get("meta", {}).get("evaluation_policy", N.POLICY)
-    if policy not in N.EVALUATION_POLICIES:
+    if r["kind"] != "lognormal" or r.get("meta", {}).get("loss") == "lognormal_censored":
+        return LN.CAP_POLICY
+    policy = r.get("meta", {}).get("evaluation_policy", LN.POLICY)
+    if policy not in LN.EVALUATION_POLICIES:
         raise ValueError("unsupported lognormal evaluation policy")
     return policy
 
@@ -249,8 +255,10 @@ def evaluate_run(r: dict, cap: float, levels: list[float]) -> tuple[dict, np.nda
     df, kind = r["df"], r["kind"]
     y = df["resp_len"].to_numpy(np.float64)
     cens = D.censored_flags(y, cap, df["censored"].to_numpy() if "censored" in df.columns else None)
+    if r.get("meta", {}).get("loss") in ("gaussian_censored", "lognormal_censored"):
+        y, cens = G.observations(y, cap, df["censored"].to_numpy() if "censored" in df else None)
     policy = evaluation_policy(r)
-    y_eff = y if policy == N.POLICY else np.where(cens, cap, y)
+    y_eff = y if policy == LN.POLICY else np.where(cens, cap, y)
     codes = prompt_keys(df)
     n_prompts = int(codes.max(initial=-1) + 1)
     row = {"run": r["run"], "method": display(r["run"]), "kind": kind, "n": int(len(df)), "n_prompts": n_prompts,
@@ -259,20 +267,7 @@ def evaluate_run(r: dict, cap: float, levels: list[float]) -> tuple[dict, np.nda
            "evaluation_policy": policy}
     row["kendall_tau_b"] = per_prompt_tau(codes, y_eff, df["score"].to_numpy(np.float64))
     curve = None
-    if kind == "lognormal":
-        mu, sigma = df["pred_lognormal_mu"].to_numpy(np.float64), df["pred_lognormal_sigma"].to_numpy(np.float64)
-        eval_cap = cap if policy == N.CAP_POLICY else None
-        per_row = N.crps(mu, sigma, y, cap=eval_cap, censored=cens)
-        cov = N.coverage(mu, sigma, y, [0.5, 0.9], cap=eval_cap, censored=cens)
-        curve = N.coverage(mu, sigma, y, levels, cap=eval_cap, censored=cens)
-        median = N.quantiles(mu, sigma, [0.5])[:, 0]
-        mae = D.crps(median, y, None, cap, cens) if eval_cap is not None else float(np.abs(y - median).mean())
-        row.update(crps=float(per_row.mean()), crps_se=clustered_se(codes, per_row),
-                   mae=mae, coverage_50=float(cov[0]), coverage_90=float(cov[1]),
-                   nll=N.nll(mu, sigma, y), nll_convention=N.NLL_CONVENTION,
-                   mean_pred=float(N.mean(mu, sigma).mean()), negative_length_probability=0.0,
-                   kendall_tau_b_median=per_prompt_tau(codes, y_eff, median))
-    elif kind == "dist":
+    if kind == "dist":
         P, e = r["probs"], r["edges"]
         per_row = D.crps(P, y, e, cap, cens, reduction="none")
         cov = D.coverage(P, y, e, cap, cens, level=[0.5, 0.9])
@@ -288,12 +283,33 @@ def evaluate_run(r: dict, cap: float, levels: list[float]) -> tuple[dict, np.nda
         per_row = G.crps(mu, sigma, y, cap, cens)
         cov = G.coverage(mu, sigma, y, cap, cens, [0.5, 0.9])
         curve = G.coverage(mu, sigma, y, cap, cens, levels)
+        is_censored = r.get("meta", {}).get("loss") == "gaussian_censored"
+        nll = G.censored_nll(mu, sigma, y, cap, cens) if is_censored else G.nll(mu, sigma, y)
+        convention = "right-censored Gaussian token density/survival, full constant" if is_censored else "uncensored Gaussian density, no constant"
         row.update(crps=float(per_row.mean()), crps_se=clustered_se(codes, per_row),
                    mae=D.crps(mu, y, None, cap, cens), coverage_50=float(cov[0]), coverage_90=float(cov[1]),
-                   nll=G.nll(mu, sigma, y), nll_convention="uncensored Gaussian density, no constant",
+                   nll=nll, nll_convention=convention,
                    mean_pred=float(G.capped_mean(mu, sigma, cap).mean()),
                    negative_length_probability=float(ndtr(-mu / sigma).mean()),
                    kendall_tau_b_median=per_prompt_tau(codes, y_eff, mu))
+    elif kind == "lognormal":
+        mu = df["pred_lognormal_mu"].to_numpy(np.float64)
+        sigma = df["pred_lognormal_sigma"].to_numpy(np.float64)
+        eval_cap = cap if policy == LN.CAP_POLICY else None
+        per_row = LN.crps(mu, sigma, y, cap=eval_cap, censored=cens)
+        cov = LN.coverage(mu, sigma, y, [0.5, 0.9], cap=eval_cap, censored=cens)
+        curve = LN.coverage(mu, sigma, y, levels, cap=eval_cap, censored=cens)
+        is_censored = r.get("meta", {}).get("loss") == "lognormal_censored"
+        median = LN.quantiles(mu, sigma, [0.5], cap if is_censored else None)[:, 0]
+        mae = D.crps(median, y, None, cap, cens) if eval_cap is not None else float(np.abs(y - median).mean())
+        nll = LN.censored_nll(mu, sigma, y, cap, cens) if is_censored else LN.nll(mu, sigma, y)
+        convention = ("right-censored log-normal token density/survival, Jacobian and full constant" if is_censored
+                      else LN.NLL_CONVENTION)
+        row.update(crps=float(per_row.mean()), crps_se=clustered_se(codes, per_row),
+                   mae=mae, coverage_50=float(cov[0]), coverage_90=float(cov[1]),
+                   nll=nll, nll_convention=convention,
+                   mean_pred=float((LN.capped_mean(mu, sigma, cap) if is_censored else LN.mean(mu, sigma)).mean()),
+                   negative_length_probability=0.0, kendall_tau_b_median=per_prompt_tau(codes, y_eff, median))
     elif kind == "logt":
         mu = df["pred_logt_mu"].to_numpy(np.float64)
         sigma = df["pred_logt_sigma"].to_numpy(np.float64)

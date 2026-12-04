@@ -84,7 +84,8 @@ def quantile_predictions(r: dict, cap: float, levels=QUANTILE_LEVELS) -> np.ndar
     levels = list(levels)
     if kind == "lognormal":
         q = N.quantiles(df["pred_lognormal_mu"].to_numpy(np.float64),
-                        df["pred_lognormal_sigma"].to_numpy(np.float64), levels)
+                        df["pred_lognormal_sigma"].to_numpy(np.float64), levels,
+                        cap=cap if E.evaluation_policy(r) == N.CAP_POLICY else None)
         if E.evaluation_policy(r) == N.POLICY:
             return q
     elif kind == "dist":
