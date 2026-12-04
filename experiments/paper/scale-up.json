@@ -1,0 +1,7 @@
+{
+  "actions": ["measure_cost", "generate"],
+  "gen_name": "qwen_gen_x4",
+  "arms_name": "qwen_arms_v2",
+  "size_scale": 4,
+  "shards": 10
+}

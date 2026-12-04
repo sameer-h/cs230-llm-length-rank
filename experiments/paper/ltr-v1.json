@@ -1,0 +1,9 @@
+{
+  "action": "launch",
+  "study": "ltr-v1",
+  "heads": ["listmle"],
+  "arms": ["1x"],
+  "seeds": [0, 1, 2],
+  "epochs": 6,
+  "patience": 6
+}
