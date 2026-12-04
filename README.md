@@ -84,6 +84,41 @@ Generating with Qwen also needs vLLM on a CUDA GPU (`pip install vllm`). Without
 
 ## Running
 
+### Validation prompt error analysis
+
+`scripts.analyze_prompt_errors` reproduces the cross-seed highest-CRPS prompt ranking and
+top-20-versus-rest statistics used for the arms-v2 error analysis. Download only validation
+predictions, probability arrays, metadata, and the original validation prompts from Modal:
+
+```bash
+mkdir -p results/error_inputs/runs results/error_inputs/data
+for run in dist-1x-s0 dist-1x-s1 dist-1x-s2; do
+  mkdir -p "results/error_inputs/runs/$run"
+  for file in val.parquet val_probs.npy meta.json; do
+    modal volume get lenrank-qwen-data "arm_runs/arms-v2/$run/$file" "results/error_inputs/runs/$run/$file"
+  done
+done
+modal volume get lenrank-qwen-data qwen_arms_v2/arm_1x/val.parquet results/error_inputs/data/val.parquet
+python -m scripts.analyze_prompt_errors \
+  --preds_dir results/error_inputs/runs \
+  --data_path results/error_inputs/data/val.parquet \
+  --out_dir results/error_analysis
+```
+
+Outputs are `prompt_ranking.csv` (all prompts, including per-seed CRPS), `top_prompts.md`
+(top 20 with full prompt text), and `summary.csv` (top 20, remaining prompts, all prompts).
+CRPS is averaged over responses within each prompt and then across seeds, not computed from
+an ensemble. Observed response lengths are capped at 2,048; cap hits include explicit
+censoring flags or lengths at/above the cap. Statistics include average observed response
+length, within-prompt length range, count/share of prompts with at least one cap hit,
+and share of total prompt-level CRPS. Summary averages weight prompts equally.
+All arms share validation prompts with four responses each; the training arm name does not
+change that count. No test predictions are read. Generated reports include dataset text;
+keep them private and do not commit them. This script does not generate response-text
+companions or upload reports.
+
+### Milestone pipeline
+
 ```bash
 bash scripts/run_milestone.sh <stage> [<stage> ...]
 ```
@@ -194,6 +229,118 @@ likelihood; the initial experiment does not use it. Other possible variations in
 the arm, seed, pooling, batch size, learning rate and epochs. Tune on validation, not test.
 The normal distribution permits negative lengths, and treating cap-hit lengths as exact can
 bias estimates; these limitations should be considered when interpreting results.
+The opt-in censored variants below address the upper-cap likelihood without changing
+these original Gaussian runs.
+
+### Cap-aware Gaussian and log-normal experiments
+
+`--loss gaussian_censored` and `--loss lognormal_censored` train with a **right-censored
+likelihood**, not a distribution truncated and renormalized below 2,048. A completed
+response contributes its density; a cap hit contributes the probability of reaching the
+cap. Existing `--loss gaussian` behavior and its NLL convention remain unchanged.
+
+For cap $C=2048$, let $d_i$ indicate censoring and $t_i=\min(\max(y_i,1),C)$.
+An explicit censoring flag below the cap uses that observed threshold, not $C$.
+Flags are combined with $y_i \ge C$; nonfinite labels and malformed flags are rejected.
+Both heads use a positive softplus scale with a floor. The objectives include the full
+density normalization, and the log-normal includes the Jacobian:
+
+$$
+\mathcal L_G=\frac1N\sum_i\left[
+(1-d_i)\left(\log\sigma_i+\tfrac12\log(2\pi)
++\frac{(t_i-\mu_i)^2}{2\sigma_i^2}\right)
+-d_i\log\Phi\left(\frac{\mu_i-t_i}{\sigma_i}\right)\right].
+$$
+
+$$
+\mathcal L_{LN}=\frac1N\sum_i\left[
+(1-d_i)\left(\log t_i+\log\sigma_i+\tfrac12\log(2\pi)
++\frac{(\log t_i-\mu_i)^2}{2\sigma_i^2}\right)
+-d_i\log\Phi\left(\frac{\mu_i-\log t_i}{\sigma_i}\right)\right].
+$$
+
+Gaussian parameters are in tokens; log-normal parameters are in natural-log tokens.
+Log survival is evaluated stably, including a float32 far-tail expansion to avoid
+overflow/vanishing gradients in older PyTorch versions. These continuous mixed
+density/survival NLLs must not be compared numerically with categorical NLL or the old
+constant-free Gaussian/log-normal scores.
+
+For predictions and scheduling use $Y=\min(\max(X,1),C)$: **all upper-tail probability
+is retained at the cap**, not discarded. Scores are $E[Y]$, and exported quantiles are
+clipped to `[1, C]`. The Gaussian can still put latent mass below zero; lower clipping
+is preserved rather than introducing a lower-truncated model. CRPS and coverage retain
+the repository's capped evaluation convention; censored interval coverage is not a
+claim about fully observed latent lengths.
+
+`experiments/cap_train.json` specifies six runs on the existing **160,000-row v2 1x arm**,
+seeds 0/1/2 for each head. Settings were verified against the saved Modal reference specs:
+Gaussian uses 6 epochs/patience 3; log-normal uses 10 epochs/patience 10. Both select by
+validation CRPS. The log-normal parameterization, initialization, numerical validation, and capped-CRPS
+integration grid are based on the uncensored implementation merged into `main` at
+`894bcfa`. The original `--loss lognormal` behavior and full-support evaluation remain
+available; `lognormal_censored` changes its likelihood and capped summaries, not the
+encoder architecture. Metadata records that basis revision. The request pins the
+encoder revision and train/validation/test SHA-256s. The launcher checks those hashes,
+160,000/4,000/20,000 split sizes, prompt disjointness, and each seed's saved baseline
+settings before submitting training. It does not generate data or adopt the partner
+branch's study coordinator or Actions workflows.
+
+```bash
+# Inspect data/reference compatibility without starting training.
+python -m scripts.modal_cap_experiments inspect
+# Submit six independent, detached A10G jobs (or select --head and --seed).
+python -m scripts.modal_cap_experiments train --receipt /path/to/cap-launch.json
+# Relaunch only the three log-normal seeds under a fresh namespace after a code change.
+python -m scripts.modal_cap_experiments train --head lognormal_censored \
+  --study cap-aware-v2-lognormal-main-20261202 --receipt /path/to/lognormal-launch.json
+```
+
+Outputs are under `arm_runs/cap-aware-v2-20261202/<head>-1x-s<seed>/` on
+`lenrank-qwen-data`: source snapshot, input/reference provenance, status, per-epoch
+validation logs, resumable checkpoint, selected `model.pt`, predictions, and metrics.
+The run refuses to overwrite an existing directory. If an interrupted training worker
+has stopped, the same command with `--resume --head HEAD --seed SEED` restores its last
+completed epoch; use the recorded source snapshot, not modified code.
+
+Training and scheduling are separate. Training selects using validation, then writes
+held-out predictions once from that selected checkpoint; it does not run queue simulations.
+For local training use `python -m lenrank.train` with either new loss and
+`--select_best val_crps`; selected checkpoints are retained even without `--save_model`.
+To produce predictions separately, `lenrank.predict_gaussian` also supports both new
+heads and checks input fingerprints before inference:
+
+```bash
+python -m lenrank.predict_gaussian --run_dir RUN_DIR --data_dir data/qwen_arms_v2/arm_1x --split test
+```
+
+It refuses to overwrite predictions. `lenrank.eval_dist` and `lenrank.arms_study` can
+score both new heads and keep legacy Gaussian NLL conventions explicit.
+
+After predictions are available, run just the two new predictors through the partner's
+continuous-batching Gittins scheduler, independently of training:
+
+```bash
+# Local copy of the saved prediction folders, or an accessible mounted Volume.
+python -m lenrank.sched_study --request experiments/cap_sched.json \
+  --root /path/to/arm_runs --out_dir /path/to/new-scheduler-results
+# The same explicit scheduling-only stage on Modal:
+python -m scripts.modal_cap_experiments schedule --request experiments/cap_sched.json \
+  --policies gittins --output cap-new-only
+```
+
+The request preserves the reference scheduler grid: training seeds 0/1/2, five simulation
+seeds starting at 100, loads 0.5/0.7/0.8/0.9/0.95, 1/8 slots, prefill cost 0.015, and queue
+recompute charging. By default it runs only the two new model-derived Gittins policies,
+not old predictors, FCFS, or oracles. `--models` can select an individual predictor locally;
+`--policies` explicitly selects other policy families.
+
+Existing policies **do not need to be rerun** if their saved rows come from the same
+workloads and simulator semantics. Standalone outputs include workload/implementation
+provenance and predictor hashes. Combine compatible baseline outputs using local
+`--reuse PATH` or Modal `--reuse OUTPUT_NAME`; `--combine-only` is available locally.
+Raw partner cell caches lack sufficient provenance and are rejected rather than
+silently treated as compatible. In that case run only the baseline policies needed for
+comparison once under this command. New outputs never overwrite old results.
 
 ### Comparing Gaussian arms
 
@@ -270,6 +417,87 @@ runtime. Forcibly interrupted runs are not evaluated on test until resumed and f
 a batch was interrupted, compare its completed runs with `modal_gaussian_compare` after they
 all finish; the interrupted batch coordinator does not restart automatically. A forced app
 stop may discard work since the last committed epoch.
+
+## Visualizing training response lengths
+
+With the prepared arms available locally, plot the same nine randomly sampled 20x training
+prompts in all three arms:
+
+```bash
+python -m lenrank.gen.plot_lengths --arms_dir data/qwen --out_dir results/response_lengths --seed 0 --bin_width 64
+```
+
+Add `--resample_panel 5` to replace only the fifth prompt from that seed's original selection,
+leaving the other eight unchanged. The replacement excludes all nine original prompts and is
+reproducible with the same seed and panel number.
+
+For Modal-prepared data, first download each training split, for example
+`modal volume get lenrank-qwen-data qwen_arms_v1/arm_20x/train.parquet data/qwen/arm_20x/train.parquet`
+(repeat for `arm_1x` and `arm_4x`, creating their local directories first).
+The command verifies that all 20x prompts exist in the smaller arms and that sampled
+responses are nested. It writes one 3x3 histogram grid and one 3x3 horizontal box-plot grid
+per arm, in PNG/PDF, plus `response_lengths.pdf` containing all six grids and full prompt
+text. `sampled_prompts.json` records the seed, ordered prompt hashes, full text and bin edges;
+`sampled_responses.csv` contains the plotted observations. Each panel is labeled by prompt
+number; full prompt text appears only on the combined PDF's prompt-reference pages.
+
+Histograms show response **counts**, not density or cumulative counts. The default buckets
+are 64 tokens wide; set `--bin_width 1` for individual-token counts. All prompts and arms use
+identical bucket edges and a shared token axis starting at zero, including the box plots.
+Box plots include individual observations and mark
+capped responses with red crosses. The 1x panels have just one response, so their collapsed
+boxes do not imply low uncertainty. Arms reuse responses and are not independent samples;
+cap-hit lengths are lower bounds, not uncensored response lengths.
+
+The [distribution experiment notes](experiments/response-length-distributions.md) record
+the decision to ignore the upper cap in the initial family-fitting experiment, its
+limitations, descriptive results, and the planned consolidation with the ablation log.
+
+## Log-normal neural experiment
+
+`--loss lognormal` predicts the location and standard deviation of natural-log length.
+It minimizes uncensored token-space NLL (including the log-length Jacobian, omitting only
+the common Gaussian normalization constant). All lengths, including 2,048-token responses,
+are exact observations. Exported predictions and quantiles are not clipped. By default,
+validation selects the best epoch by analytic full-support CRPS. Opt into
+`--lognormal_eval_policy cap_aware` to select and evaluate with CRPS integrated over
+[1, 2048], using the historical censor-flag convention. This does not change the
+uncensored likelihood or add a model. Coverage and tail diagnostics follow the selected
+evaluation policy; mixed full-support/cap-aware comparisons are rejected.
+
+The manual-only study uses the exact prepared data fingerprints and common settings from
+[PR #1](https://github.com/sameer-h/cs230-llm-length-rank/pull/1), with 1x/4x/20x arms,
+seeds 0/1/2, and ten epochs per run. It retains every completed epoch, the selected model,
+and resumable state. The original launch request and GitHub workflow are unchanged.
+
+```bash
+# Validate and print only: no remote calls.
+python -m scripts.modal_lognormal_study --request experiments/lognormal_arms_launch.json
+# Explicitly launch nine T4 runs, detached.
+python -m scripts.modal_lognormal_study --request experiments/lognormal_arms_launch.json --launch
+```
+
+The separate `experiments/lognormal_arms_v2_launch.json` request uses the larger v2
+dataset (160,000 training responses per arm), the same validation/test splits, capped
+CRPS selection, and nine A10 runs (three arms, seeds 0/1/2, ten epochs):
+
+```bash
+python -m scripts.modal_lognormal_study --request experiments/lognormal_arms_v2_launch.json
+python -m scripts.modal_lognormal_study --request experiments/lognormal_arms_v2_launch.json --launch
+```
+
+The launch receipt is `results/arm_studies/<study>/launch.json`. On `lenrank-qwen-data`,
+`arm_studies/<study>/` holds status, request, exact source snapshot (`source.zip`) and final
+analysis; `arm_runs/<study>/lognormal-<arm>-s<seed>/` holds predictions, logs, selected
+`model.pt`, `training_checkpoint.pt`, and `epochs/epoch-NNNN/model.pt`. Snapshot storage
+and all requested data fingerprints are checked before GPU workers start. Do not resubmit
+while an earlier attempt is active.
+
+Saved selected/epoch models support explicit-split inference without overwriting outputs:
+
+```bash
+python -m lenrank.predict_parametric --run_dir RUN_OR_EPOCH_DIR --data_dir ARM_DIR --split test
+```
 
 ## Data schema
 

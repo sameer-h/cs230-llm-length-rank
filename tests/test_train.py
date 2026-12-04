@@ -43,8 +43,11 @@ def run_train(env, loss, run_name, *extra):
 
 def expected_columns(loss=None):
     """Columns each head writes to its prediction file."""
-    if loss == "gaussian":
+    if loss in train.GAUSSIAN_HEADS:
         return PRED_COLUMNS + ["prompt_hash", "censored", "pred_mean", "pred_sigma", "pred_capped_mean",
+                               *D.DEFAULT_QUANTILES]
+    if loss in train.LOGNORMAL_HEADS:
+        return PRED_COLUMNS + ["prompt_hash", "censored", "pred_lognormal_mu", "pred_lognormal_sigma", "pred_mean",
                                *D.DEFAULT_QUANTILES]
     if loss == "dist":
         return PRED_COLUMNS + ["prompt_hash", "censored"] + train.DIST_PRED_COLUMNS
@@ -71,7 +74,7 @@ def test_train_end_to_end_writes_schema(env, loss):
     res = run_train(env, loss, f"e2e_{loss}", "--lr", "1e-3", "--max_steps", "30", "--eval_every_steps", "15",
                     "--max_eval", "50")
     run_dir = res["run_dir"]
-    if loss != "gaussian":
+    if loss not in ("gaussian", "lognormal"):
         assert not (Path(run_dir) / "epochs").exists()
     val_df = pd.read_parquet(f"{env['data']}/val.parquet")
     test_df = pd.read_parquet(f"{env['data']}/test.parquet")
@@ -105,7 +108,7 @@ def test_train_end_to_end_writes_schema(env, loss):
     if loss == "mse_log":
         expected = np.expm1(pred["score"] * meta["target_log1p_std"] + meta["target_log1p_mean"])
         np.testing.assert_allclose(pred["pred_len"], expected, rtol=1e-10)
-    if loss in train.POINT_LOSSES or loss in ("dist", "gaussian", "tie"):
+    if loss in train.POINT_LOSSES or loss in ("dist", "tie", *train.PARAMETRIC_HEADS):
         assert set(meta["test_dist_metrics"]) >= {"crps"} and meta["test_dist_metrics"]["crps"] > 0
 
 

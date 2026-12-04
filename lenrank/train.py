@@ -28,12 +28,18 @@ from tqdm.auto import tqdm
 
 from lenrank import dist as distmod
 from lenrank import gaussian
+from lenrank import lognormal
 from lenrank import logt
 from lenrank import losses as lossmod
 from lenrank.data.dataset import EpochBatchSampler, PadCollator, PromptDataset, load_split, subsample_positions
 from lenrank.models.encoder import LengthRanker
 
-LOSSES = ("mse_log", "pairwise", "pairwise_weighted", "listmle", "bucket", "l1", "dist", "gaussian", "tie")
+LOSSES = ("mse_log", "pairwise", "pairwise_weighted", "listmle", "bucket", "l1", "dist", "gaussian", "tie",
+          "lognormal", "gaussian_censored", "lognormal_censored")
+CENSORED_HEADS = ("gaussian_censored", "lognormal_censored")
+GAUSSIAN_HEADS = ("gaussian", "gaussian_censored")
+LOGNORMAL_HEADS = ("lognormal", "lognormal_censored")
+PARAMETRIC_HEADS = (*GAUSSIAN_HEADS, *LOGNORMAL_HEADS)
 RANKING_LOSSES = ("pairwise", "pairwise_weighted", "listmle")
 POINT_LOSSES = ("mse_log", "l1")
 PRED_COLUMNS = ["conversation_id", "model", "prompt_len", "resp_len", "score"]
@@ -44,8 +50,9 @@ DIST_PRED_COLUMNS = ["pred_mean", *distmod.DEFAULT_QUANTILES]
 
 def val_history_columns(loss: str) -> list[str]:
     """Columns of the validation history file."""
-    extra = {"dist": ["val_nll", "val_crps"], "gaussian": ["val_nll", "val_crps"], "l1": ["val_crps"],
-             "tie": ["val_crps"]}.get(loss, [])
+    extra = {"dist": ["val_nll", "val_crps"], "gaussian": ["val_nll", "val_crps"],
+             "gaussian_censored": ["val_nll", "val_crps"], "lognormal_censored": ["val_nll", "val_crps"], "l1": ["val_crps"],
+             "tie": ["val_crps"], "lognormal": ["val_nll", "val_crps"]}.get(loss, [])
     return VAL_HISTORY_COLUMNS + extra
 
 
@@ -182,6 +189,7 @@ def make_loss_fn(
     gaussian_scale: float = 1.0,
     sigma_floor: float = 1e-3,
     tie_targets: torch.Tensor | None = None,
+    lognormal_sigma_floor: float = lognormal.SIGMA_FLOOR,
 ) -> Callable[[torch.Tensor, dict], torch.Tensor]:
     """Build the loss function for the chosen head."""
     cens_t = None if censored is None else torch.from_numpy(np.asarray(censored, dtype=bool))
@@ -193,6 +201,13 @@ def make_loss_fn(
         if loss == "tie":
             return torch.nn.functional.mse_loss(out, tie_targets[batch["index"]].to(out.device))
         lengths = batch["resp_len"].to(out.device)
+        if loss == "lognormal":
+            return lognormal.nll_torch(out, lengths, lognormal_sigma_floor)
+        if loss in CENSORED_HEADS:
+            c = None if cens_t is None else cens_t[batch["index"]]
+            if loss == "gaussian_censored":
+                return gaussian.censored_nll_torch(out, lengths, gaussian_scale, sigma_floor, cap, c)
+            return lognormal.censored_nll_torch(out, lengths, cap, c, lognormal_sigma_floor)
         if loss == "gaussian":
             return gaussian.nll_torch(out, lengths, gaussian_scale, sigma_floor)
         if loss == "l1":
@@ -399,7 +414,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--n_bins", type=int, default=64,
                    help="dist: number of length bins, including the overflow bin [cap, inf)")
     p.add_argument("--cap", type=float, default=2048,
-                   help="generation cap: lengths >= cap are censored (dist NLL, l1 target clipping, CRPS range)")
+                   help="generation cap: censored likelihoods, capped predictions and CRPS range")
     p.add_argument("--head_bias_init", default="prior", choices=["prior", "zero"],
                    help="dist / l1: start the head bias at the training prior (log bin frequencies / median)")
     p.add_argument("--run_name", default=None)
@@ -414,7 +429,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--eval_every_epoch", action="store_true", help="evaluate validation at each complete epoch")
     p.add_argument("--select_best", default="none", choices=["none", "val_crps", "val_tau"],
                    help="val_crps: keep the weights of the complete epoch with the lowest validation CRPS and write "
-                        "the final predictions from them (dist, gaussian, tie and l1; implies --eval_every_epoch). "
+                        "the final predictions from them (distributional heads and l1; implies --eval_every_epoch). "
                         "val_tau: the same with the highest validation Kendall tau (any head)")
     p.add_argument("--patience", type=int, default=None,
                    help="with --select_best: stop once this many epochs in a row have not improved the validation score")
@@ -423,6 +438,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--validation_only", action="store_true", help="do not load or evaluate the test split")
     p.add_argument("--gaussian_sigma_floor", type=float, default=1e-3,
                    help="minimum standard deviation in training-scale units")
+    p.add_argument("--lognormal_sigma_floor", type=float, default=lognormal.SIGMA_FLOOR,
+                   help="minimum log-normal standard deviation in log-token units")
+    p.add_argument("--lognormal_eval_policy", choices=lognormal.EVALUATION_POLICIES, default=lognormal.POLICY,
+                   help="uncensored lognormal evaluation policy; censored heads always use cap-aware evaluation")
     p.add_argument("--no_progress", action="store_true", help="disable tqdm bars")
     return p.parse_args(argv)
 
@@ -441,6 +460,9 @@ def main(argv: Sequence[str] | None = None, on_epoch_complete: Callable[[int], b
     if resume and checkpoint_path is None:
         raise ValueError("resuming requires a checkpoint path")
     args = parse_args(argv)
+    if args.loss != "lognormal" and args.lognormal_eval_policy != lognormal.POLICY:
+        raise ValueError("--lognormal_eval_policy applies only to --loss lognormal")
+    evaluation_policy = args.lognormal_eval_policy if args.loss == "lognormal" else lognormal.CAP_POLICY
     if args.select_best != "none":
         if args.select_best == "val_crps" and "val_crps" not in val_history_columns(args.loss):
             raise SystemExit(f"[train] --select_best {args.select_best} needs a head that logs val_crps, not {args.loss}")
@@ -474,9 +496,21 @@ def main(argv: Sequence[str] | None = None, on_epoch_complete: Callable[[int], b
 
     def censored_of(df: pd.DataFrame) -> np.ndarray:
         col = df["censored"].to_numpy() if "censored" in df.columns else None
+        if args.loss in CENSORED_HEADS:
+            return gaussian.observations(df["resp_len"].to_numpy(), cap, col)[1]
         return distmod.censored_flags(df["resp_len"].to_numpy(), cap, col)
 
     cens_train, cens_val, cens_test = censored_of(df_train), censored_of(df_val), censored_of(df_test)
+    if args.loss == "lognormal":
+        for split, frame in (("train", df_train), ("val", df_val), ("test", df_test)):
+            lengths = frame["resp_len"].to_numpy(np.float64)
+            if not np.isfinite(lengths).all() or np.any(lengths <= 0):
+                raise ValueError(f"{split}: lognormal lengths must be finite and positive")
+    input_hashes = None
+    if args.loss in CENSORED_HEADS:
+        from lenrank.gen.prepare_experiment import _sha256
+        input_hashes = {split: _sha256(Path(args.data_dir) / f"{split}.parquet")
+                        for split in ("train", "val", "test") if (Path(args.data_dir) / f"{split}.parquet").exists()}
 
     run_name = args.run_name or f"{args.loss}_{'+'.join(models)}_s{args.seed}"
     run_dir = Path(args.out_dir).expanduser() / run_name
@@ -512,7 +546,9 @@ def main(argv: Sequence[str] | None = None, on_epoch_complete: Callable[[int], b
     gaussian_scale = max(float(train_L.mean()), 1.0)
     if args.gaussian_sigma_floor <= 0 or not math.isfinite(args.gaussian_sigma_floor):
         raise ValueError("gaussian_sigma_floor must be finite and positive")
-    if args.loss == "gaussian":
+    if not math.isfinite(args.lognormal_sigma_floor) or args.lognormal_sigma_floor <= 0:
+        raise ValueError("lognormal_sigma_floor must be finite and positive")
+    if args.loss in PARAMETRIC_HEADS:
         n_outputs = 2
     if args.loss == "l1":
         l1_scale = float(np.minimum(train_L, cap).mean())
@@ -533,9 +569,11 @@ def main(argv: Sequence[str] | None = None, on_epoch_complete: Callable[[int], b
     postprocess = (lambda o: torch.softmax(o, dim=-1)) if args.loss == "dist" else None
     if args.loss == "tie":
         postprocess = lambda o: logt.parameters(o, tie_stats)
-    if args.loss == "gaussian":
+    if args.loss in GAUSSIAN_HEADS:
         postprocess = lambda o: gaussian.parameters(o, gaussian_scale, args.gaussian_sigma_floor)
-    out_dim = n_outputs if args.loss in ("dist", "gaussian", "tie") else None
+    if args.loss in LOGNORMAL_HEADS:
+        postprocess = lambda o: lognormal.parameters(o, args.lognormal_sigma_floor)
+    out_dim = n_outputs if args.loss in ("dist", "tie", *PARAMETRIC_HEADS) else None
     hist_cols = val_history_columns(args.loss)
 
     batch_by_model = args.batch_by_model == "on" or (
@@ -567,10 +605,17 @@ def main(argv: Sequence[str] | None = None, on_epoch_complete: Callable[[int], b
     bias_init = args.head_bias_init == "prior" and args.loss in ("dist", "l1")
     if bias_init:
         init_head_bias(model, args.loss, train_L, cens_train, dist_edges, l1_scale, cap)
-    if args.loss == "gaussian" and args.head_bias_init == "prior":
-        sigma0 = max(float(train_L.std()) / gaussian_scale - args.gaussian_sigma_floor, 1e-4)
+    lognormal_prior = None
+    if args.loss in LOGNORMAL_HEADS:
+        log_lengths = np.log(np.clip(train_L, 1, cap)) if args.loss in CENSORED_HEADS else np.log(train_L)
+        lognormal_prior = {"mu": float(log_lengths.mean()), "sigma": float(log_lengths.std())}
+    if args.loss in PARAMETRIC_HEADS and args.head_bias_init == "prior":
+        prior = log_lengths if args.loss in LOGNORMAL_HEADS else train_L
+        scale = 1.0 if args.loss in LOGNORMAL_HEADS else gaussian_scale
+        floor = args.lognormal_sigma_floor if args.loss in LOGNORMAL_HEADS else args.gaussian_sigma_floor
+        sigma0 = max(float(prior.std()) / scale - floor, 1e-4)
         with torch.no_grad():
-            model.head.bias[0] = float(train_L.mean()) / gaussian_scale
+            model.head.bias[0] = float(prior.mean()) / scale
             model.head.bias[1] = sigma0 + math.log(-math.expm1(-sigma0))
         bias_init = True
     n_params = sum(p.numel() for p in model.parameters())
@@ -580,7 +625,7 @@ def main(argv: Sequence[str] | None = None, on_epoch_complete: Callable[[int], b
     loss_fn = make_loss_fn(args.loss, target_mean, target_std, bucket_edges,
                            dist_edges=dist_edges, censored=cens_train, l1_scale=l1_scale, cap=cap,
                            gaussian_scale=gaussian_scale, sigma_floor=args.gaussian_sigma_floor,
-                           tie_targets=tie_targets)
+                           tie_targets=tie_targets, lognormal_sigma_floor=args.lognormal_sigma_floor)
     precision_name = {None: "fp32", torch.bfloat16: "bf16", torch.float16: "fp16+GradScaler"}[amp_dtype]
 
     def model_payload() -> dict:
@@ -590,10 +635,19 @@ def main(argv: Sequence[str] | None = None, on_epoch_complete: Callable[[int], b
                 "target_log1p_mean": target_mean, "target_log1p_std": target_std,
                 "dropout": args.dropout, "max_len": args.max_len, "condition_on_model": args.condition_on_model,
                 "models": models, "encoder_revision": encoder_revision, "gaussian_scale": gaussian_scale,
-                "gaussian_sigma_floor": args.gaussian_sigma_floor, "tie": tie_stats}
+                "gaussian_sigma_floor": args.gaussian_sigma_floor, "tie": tie_stats,
+                "lognormal_sigma_floor": args.lognormal_sigma_floor,
+                "evaluation_policy": evaluation_policy, "lognormal_prior": lognormal_prior,
+                "lognormal_nll": lognormal.NLL_CONVENTION if args.loss == "lognormal" else None,
+                "lognormal_basis_revision": lognormal.BASIS_REVISION if args.loss in LOGNORMAL_HEADS else None,
+                "objective": "right-censored full token density/survival NLL" if args.loss in CENSORED_HEADS else None,
+                "parameter_units": ("log tokens" if args.loss in LOGNORMAL_HEADS else "tokens")
+                if args.loss in PARAMETRIC_HEADS else None,
+                "data_sha256": input_hashes}
 
     counts = df_train["model"].value_counts()
-    print(f"[train] run={run_name} loss={args.loss} device={device.type} precision={precision_name}")
+    print(f"[train] run={run_name} loss={args.loss} device={device.type} precision={precision_name} "
+          f"evaluation_policy={evaluation_policy}")
     print(f"[train] encoder={args.encoder} params={n_params / 1e6:.2f}M max_len={args.max_len} pooling={args.pooling}")
     print("[train] rows train/val/test = %d/%d/%d (monitor %d); per-model train: %s"
           % (len(train_ds), len(val_ds), len(test_ds), len(mon_ds), ", ".join(f"{m}={counts.get(m, 0)}" for m in models)))
@@ -649,25 +703,44 @@ def main(argv: Sequence[str] | None = None, on_epoch_complete: Callable[[int], b
         return np.expm1(out * target_std + target_mean)
 
     def to_scores(out: np.ndarray) -> np.ndarray:
-        if args.loss == "gaussian":
+        if args.loss == "lognormal":
+            return lognormal.mean(out[:, 0], out[:, 1])
+        if args.loss in GAUSSIAN_HEADS:
             return gaussian.capped_mean(out[:, 0], out[:, 1], cap)
+        if args.loss == "lognormal_censored":
+            return lognormal.capped_mean(out[:, 0], out[:, 1], cap)
         if args.loss == "tie":
             return logt.censored_mean(out[:, 0], out[:, 1], cap)
         return distmod.mean_length(out, dist_edges) if args.loss == "dist" else out
 
     def prob_metrics(out: np.ndarray, y: np.ndarray, cens: np.ndarray, full: bool = False) -> dict:
         """NLL and CRPS for heads that predict a distribution."""
+        if args.loss == "lognormal":
+            mu, sigma = out[:, 0], out[:, 1]
+            eval_cap = cap if evaluation_policy == lognormal.CAP_POLICY else None
+            m = {"nll": lognormal.nll(mu, sigma, y),
+                 "crps": float(lognormal.crps(mu, sigma, y, cap=eval_cap, censored=cens).mean())}
+            if full:
+                cov = lognormal.coverage(mu, sigma, y, [0.5, 0.9], cap=eval_cap, censored=cens)
+                m.update(coverage_50=float(cov[0]), coverage_90=float(cov[1]))
+            return m
         if args.loss == "dist":
             m = {"nll": distmod.censored_nll(out, y, dist_edges, cens), "crps": distmod.crps(out, y, dist_edges, cap, cens)}
             if full:
                 cov = distmod.coverage(out, y, dist_edges, cap, cens, level=[0.5, 0.9])
                 m.update(coverage_50=float(cov[0]), coverage_90=float(cov[1]))
             return m
-        if args.loss == "gaussian":
+        if args.loss in PARAMETRIC_HEADS:
+            if args.loss in CENSORED_HEADS:
+                y, cens = gaussian.observations(y, cap, cens)
             mu, sigma = out[:, 0], out[:, 1]
-            m = {"nll": gaussian.nll(mu, sigma, y), "crps": float(gaussian.crps(mu, sigma, y, cap, cens).mean())}
+            distribution = lognormal if args.loss == "lognormal_censored" else gaussian
+            nll = (gaussian.nll(mu, sigma, y) if args.loss == "gaussian"
+                   else distribution.censored_nll(mu, sigma, y, cap, cens))
+            m = {"nll": nll, "crps": float(distribution.crps(mu, sigma, y, cap, cens).mean())}
             if full:
-                cov = gaussian.coverage(mu, sigma, y, cap, cens, [0.5, 0.9])
+                cov = (lognormal.coverage(mu, sigma, y, [0.5, 0.9], cap=cap, censored=cens)
+                       if args.loss == "lognormal_censored" else gaussian.coverage(mu, sigma, y, cap, cens, [0.5, 0.9]))
                 m.update(coverage_50=float(cov[0]), coverage_90=float(cov[1]))
             return m
         if args.loss == "tie":
@@ -764,12 +837,14 @@ def main(argv: Sequence[str] | None = None, on_epoch_complete: Callable[[int], b
         if step - epoch_step0 == steps_per_epoch:
             if args.eval_every_epoch and (not val_history or val_history[-1]["step"] != step):
                 run_eval(step)
-            if args.loss == "gaussian":
+            if args.loss in ("gaussian", "lognormal"):
                 save_epoch_model(run_dir / "epochs" / f"epoch-{epoch + 1:04d}" / "model.pt",
                                  {**model_payload(), "epoch": epoch + 1, "step": step})
             if args.select_best != "none":
                 value = (float(val_history[-1]["val_crps"]) if args.select_best == "val_crps"
                          else -float(val_history[-1]["kendall_tau_b"]))
+                if not math.isfinite(value):
+                    raise FloatingPointError(f"nonfinite validation score after epoch {epoch + 1}")
                 if value < best["value"]:
                     best = {"value": value, "epoch": epoch + 1, "step": step,
                             "state": {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}}
@@ -818,16 +893,23 @@ def main(argv: Sequence[str] | None = None, on_epoch_complete: Callable[[int], b
     def prediction_columns(out: np.ndarray, df: pd.DataFrame, cens: np.ndarray) -> tuple[np.ndarray, dict]:
         """Extra prediction columns for each head."""
         scores = to_scores(out)
-        if args.loss not in ("dist", "gaussian", "tie") and args.loss not in POINT_LOSSES:
+        if args.loss not in ("dist", "tie", *PARAMETRIC_HEADS) and args.loss not in POINT_LOSSES:
             return scores, {}
         extra = {"prompt_hash": df["prompt_hash"].to_numpy()} if "prompt_hash" in df.columns else {}
         extra["censored"] = cens
-        if args.loss == "gaussian":
+        if args.loss in GAUSSIAN_HEADS:
             extra["pred_mean"] = out[:, 0]
             extra["pred_sigma"] = out[:, 1]
             extra["pred_capped_mean"] = scores
             q = gaussian.quantiles(out[:, 0], out[:, 1], list(distmod.DEFAULT_QUANTILES.values()))
+            if args.loss == "gaussian_censored":
+                q = np.clip(q, 1, cap)
             extra.update({name: q[:, j] for j, name in enumerate(distmod.DEFAULT_QUANTILES)})
+            if "sample_idx" in df.columns:
+                extra["sample_idx"] = df["sample_idx"].to_numpy()
+        elif args.loss in LOGNORMAL_HEADS:
+            extra.update(lognormal.prediction_columns(out[:, 0], out[:, 1],
+                                                     cap if args.loss == "lognormal_censored" else None))
             if "sample_idx" in df.columns:
                 extra["sample_idx"] = df["sample_idx"].to_numpy()
         elif args.loss == "tie":
@@ -863,11 +945,12 @@ def main(argv: Sequence[str] | None = None, on_epoch_complete: Callable[[int], b
         print(f"[train] test tau_b={test_met['kendall_tau_b']:.4f} wacc={test_met['weighted_pairwise_acc']:.4f} (n={test_met['n']})")
     for name, pm in (("val ", val_pm), ("test", test_pm)):
         if pm:
-            print(f"[train] {name} " + " ".join(f"{k}={v:.4f}" for k, v in pm.items()) + f" (over all rows, CRPS on [1, {cap:g}])")
+            support = "(0, infinity)" if evaluation_policy == lognormal.POLICY else f"[1, {cap:g}]"
+            print(f"[train] {name} " + " ".join(f"{k}={v:.4f}" for k, v in pm.items()) + f" (over all rows, CRPS on {support})")
     print(f"[train] inference {infer_ex_s:.1f} examples/s (batch {eval_bs})"
           + (f"; single request median {bench['infer_ms_per_request_bs1']:.2f} ms" if bench else ""))
 
-    if args.save_model:
+    if args.save_model or args.loss in CENSORED_HEADS:
         torch.save(model_payload(), run_dir / "model.pt")
 
     import transformers
@@ -914,9 +997,18 @@ def main(argv: Sequence[str] | None = None, on_epoch_complete: Callable[[int], b
         "cap": cap,
         "n_bins": None if dist_edges is None else len(dist_edges),
         "dist_edges": None if dist_edges is None else [float(e) for e in dist_edges],
-        "gaussian_scale": gaussian_scale if args.loss == "gaussian" else None,
-        "gaussian_sigma_floor": args.gaussian_sigma_floor if args.loss == "gaussian" else None,
+        "gaussian_scale": gaussian_scale if args.loss in GAUSSIAN_HEADS else None,
+        "gaussian_sigma_floor": args.gaussian_sigma_floor if args.loss in GAUSSIAN_HEADS else None,
         "gaussian_nll": "log(sigma) + 0.5*((y-mean)/sigma)^2; no constant; uncensored" if args.loss == "gaussian" else None,
+        "lognormal_sigma_floor": args.lognormal_sigma_floor if args.loss in LOGNORMAL_HEADS else None,
+        "lognormal_prior": lognormal_prior,
+        "lognormal_nll": lognormal.NLL_CONVENTION if args.loss == "lognormal" else None,
+        "lognormal_basis_revision": lognormal.BASIS_REVISION if args.loss in LOGNORMAL_HEADS else None,
+        "evaluation_policy": evaluation_policy,
+        "objective": "right-censored full token density/survival NLL" if args.loss in CENSORED_HEADS else None,
+        "parameter_units": ("log tokens" if args.loss in LOGNORMAL_HEADS else "tokens")
+        if args.loss in PARAMETRIC_HEADS else None,
+        "data_sha256": input_hashes,
         "dist_score": "predicted mean length (geometric bin midpoints; overflow bin at the cap, a lower bound)"
         if args.loss == "dist" else None,
         "l1_scale": l1_scale if args.loss == "l1" else None,
@@ -924,7 +1016,10 @@ def main(argv: Sequence[str] | None = None, on_epoch_complete: Callable[[int], b
         "pred_len": {"l1": "score * l1_scale (tokens)",
                      "mse_log": "expm1(score * target_log1p_std + target_log1p_mean) (tokens)"}.get(args.loss),
         "head_bias_init": "prior" if bias_init else "zero",
-        "censoring": ("uncensored Gaussian likelihood; cap flags used only for evaluation" if args.loss == "gaussian"
+        "censoring": ("uncensored log-normal likelihood; cap flags used only for evaluation"
+                     if args.loss == "lognormal" and evaluation_policy == lognormal.CAP_POLICY
+                     else "exact observations; cap and censor flags are provenance only" if args.loss == "lognormal"
+                     else "uncensored Gaussian likelihood; cap flags used only for evaluation" if args.loss == "gaussian"
                       else ("censored column OR resp_len >= cap" if "censored" in df_train.columns else "resp_len >= cap")),
         "censored_share": {"train": float(cens_train.mean()), "val": float(cens_val.mean()),
                            "test": float(cens_test.mean()) if len(cens_test) else None},
