@@ -83,7 +83,7 @@ recompute cost used by the simulator (`cost_measurement/result.json`, c = 0.015)
 | Metrics and bootstrap intervals | the same launcher with `arms-v1-analyze.json`, `arms-v2-analyze.json` |
 | Dropout study | the same launcher with `drop-v2-d00.json`, `drop-v2-d02.json`, `drop-v2-d03.json`, `drop-v2-h05.json` |
 | Log-normal | `python -m scripts.modal_lognormal_study --request experiments/lognormal_arms_launch.json --launch` (40,000), `lognormal_arms_v2_launch.json` (160,000) |
-| Censored Gaussian and log-normal | `python -m scripts.modal_cap_experiments train --receipt cap-launch.json` (settings in `experiments/cap_train.json`) |
+| Censored Gaussian and log-normal | `python -m scripts.modal_cap_experiments train --receipt cap-launch.json` (settings in `experiments/cap_train.json`). The censored log-normal runs in the report were relaunched with `--head lognormal_censored --study cap-aware-v2-lognormal-main-20261202` |
 
 ### 3. Scheduling
 
@@ -124,7 +124,7 @@ response-length figure and the validation error analysis come from `lenrank.gen.
 
 | In the report | Studies |
 | --- | --- |
-| Prediction tables | `arms-v1`, `arms-v1-tie`, `arms-v2`, `arms-v2-tie`, `lognormal-arms-v1-10ep`, `lognormal-arms-v2-10ep-capcrps`, `cap-aware-v2-20261202` |
+| Prediction tables | `arms-v1`, `arms-v1-tie`, `arms-v2`, `arms-v2-tie`, `lognormal-arms-v1-10ep`, `lognormal-arms-v2-10ep-capcrps`, `cap-aware-v2-20261202`, `cap-aware-v2-lognormal-main-20261202` |
 | Dropout table | `arms-v2` (dropout 0.1), `drop-v2-d00`, `drop-v2-d02`, `drop-v2-d03`, `drop-v2-h05` |
 | Scheduling tables and figures | `sched-v2`, `sched-v2-lognormal`, and the censored-head run from `experiments/cap_sched.json` |
 | Scheduling with 40,000-budget predictors | `sched-v1-cost` |
