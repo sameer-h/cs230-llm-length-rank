@@ -84,6 +84,41 @@ Generating with Qwen also needs vLLM on a CUDA GPU (`pip install vllm`). Without
 
 ## Running
 
+### Validation prompt error analysis
+
+`scripts.analyze_prompt_errors` reproduces the cross-seed highest-CRPS prompt ranking and
+top-20-versus-rest statistics used for the arms-v2 error analysis. Download only validation
+predictions, probability arrays, metadata, and the original validation prompts from Modal:
+
+```bash
+mkdir -p results/error_inputs/runs results/error_inputs/data
+for run in dist-1x-s0 dist-1x-s1 dist-1x-s2; do
+  mkdir -p "results/error_inputs/runs/$run"
+  for file in val.parquet val_probs.npy meta.json; do
+    modal volume get lenrank-qwen-data "arm_runs/arms-v2/$run/$file" "results/error_inputs/runs/$run/$file"
+  done
+done
+modal volume get lenrank-qwen-data qwen_arms_v2/arm_1x/val.parquet results/error_inputs/data/val.parquet
+python -m scripts.analyze_prompt_errors \
+  --preds_dir results/error_inputs/runs \
+  --data_path results/error_inputs/data/val.parquet \
+  --out_dir results/error_analysis
+```
+
+Outputs are `prompt_ranking.csv` (all prompts, including per-seed CRPS), `top_prompts.md`
+(top 20 with full prompt text), and `summary.csv` (top 20, remaining prompts, all prompts).
+CRPS is averaged over responses within each prompt and then across seeds, not computed from
+an ensemble. Observed response lengths are capped at 2,048; cap hits include explicit
+censoring flags or lengths at/above the cap. Statistics include average observed response
+length, within-prompt length range, count/share of prompts with at least one cap hit,
+and share of total prompt-level CRPS. Summary averages weight prompts equally.
+All arms share validation prompts with four responses each; the training arm name does not
+change that count. No test predictions are read. Generated reports include dataset text;
+keep them private and do not commit them. This script does not generate response-text
+companions or upload reports.
+
+### Milestone pipeline
+
 ```bash
 bash scripts/run_milestone.sh <stage> [<stage> ...]
 ```
