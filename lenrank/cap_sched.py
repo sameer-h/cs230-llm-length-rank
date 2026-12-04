@@ -1,10 +1,8 @@
-"""Standalone scheduling of saved predictions; never trains or launches remote jobs.
+"""Schedule saved predictions without training or launching remote jobs.
 
-Run ``python -m lenrank.cap_sched --help``. Each invocation writes a NEW directory.
-``--models`` selects run keys; ``--policies`` selects policy families (default:
-Gittins only). References and L1 must be explicitly selected. ``--combine`` accepts
-only outputs from this command with matching workload/implementation provenance,
-not the partner's policy-less cell cache. Raw rows remain available in rows.csv.
+Each run writes a new directory. ``--models`` picks run keys and ``--policies`` picks
+policy families (default: Gittins only). ``--combine`` accepts only outputs of this
+command with matching workload and source hashes.
 """
 from __future__ import annotations
 
@@ -76,7 +74,7 @@ def effective_request(request: dict) -> dict:
 
 
 def build_cells(request: dict) -> list[dict]:
-    """The partner's load/slots/prefill/training-seed/simulation-seed grid."""
+    """The load/slots/prefill/training-seed/simulation-seed grid."""
     r = effective_request(request)
     return [{"rho": float(rho), "n_slots": int(slots), "prefill_cost": float(cost),
              "train_seed": int(seed), "sim_seed": int(sim)}
@@ -422,7 +420,7 @@ def _tuned(rows: pd.DataFrame, specs: dict) -> pd.DataFrame:
 
 def analyze(rows: pd.DataFrame, out_dir: str | Path, n_boot: int = 10_000, seed: int = 0,
             specs: dict | None = None) -> dict:
-    """Summarize partner-tuned families and paired L1 comparisons on matching workloads."""
+    """Summarize tuned families and paired L1 comparisons on matching workloads."""
     out_dir = Path(out_dir)
     metrics = [c for c in rows if c not in ROW_KEY]
     tuned = _tuned(rows, specs or {})
