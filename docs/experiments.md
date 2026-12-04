@@ -200,8 +200,8 @@ available; `lognormal_censored` changes its likelihood and capped summaries, not
 encoder architecture. Metadata records that basis revision. The request pins the
 encoder revision and train/validation/test SHA-256s. The launcher checks those hashes,
 160,000/4,000/20,000 split sizes, prompt disjointness, and each seed's saved baseline
-settings before submitting training. It does not generate data or adopt the partner
-branch's study coordinator or Actions workflows.
+settings before submitting training. It does not generate data and does not use the
+arm-study coordinator or the Actions workflows.
 
 ```bash
 # Inspect data/reference compatibility without starting training.
@@ -234,7 +234,7 @@ python -m lenrank.predict_gaussian --run_dir RUN_DIR --data_dir data/qwen_arms_v
 It refuses to overwrite predictions. `lenrank.eval_dist` and `lenrank.arms_study` can
 score both new heads and keep legacy Gaussian NLL conventions explicit.
 
-After predictions are available, run just the two new predictors through the partner's
+After predictions are available, run just the two new predictors through the
 continuous-batching Gittins scheduler, independently of training:
 
 ```bash
@@ -256,7 +256,7 @@ Existing policies **do not need to be rerun** if their saved rows come from the 
 workloads and simulator semantics. Standalone outputs include workload/implementation
 provenance and predictor hashes. Combine compatible baseline outputs using local
 `--reuse PATH` or Modal `--reuse OUTPUT_NAME`; `--combine-only` is available locally.
-Raw partner cell caches lack sufficient provenance and are rejected rather than
+Raw cell caches from `lenrank.sched_study` lack sufficient provenance and are rejected rather than
 silently treated as compatible. In that case run only the baseline policies needed for
 comparison once under this command. New outputs never overwrite old results.
 
