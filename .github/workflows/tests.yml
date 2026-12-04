@@ -1,8 +1,11 @@
 name: tests
 on:
   push:
-    branches: [main, final-merge]
+    branches: [main]
   pull_request:
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   pytest:
     runs-on: ubuntu-latest
