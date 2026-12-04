@@ -1,29 +1,5 @@
 """Turn the generated Qwen responses into the three equal-budget training arms.
 
-Each arm is a directory of train/val/test parquet files in the processed-split schema
-(see the README's data schema) plus `censored` and `sample_idx`, so `lenrank.train --data_dir <arm>` reads it
-like the LMSYS logs:
-
-    conversation_id  f"{prompt_hash}-{sample_idx}"
-    model            'qwen2.5-1.5b-instruct'
-    prompt           raw prompt text from the processed split
-    prompt_hash      as in the processed split
-    prompt_len       Qwen tokens of the raw prompt (no chat template)
-    resp_len         generated tokens (see lenrank.gen.generate)
-    censored         the response hit the generation cap
-    sample_idx       which of the prompt's samples this row is
-
-    arm_1x   train: ranks < 40,000, sample 0            (train_l1)
-    arm_4x   train: ranks < 10,000, samples 0..3        (train_l1 + train_l4)
-    arm_20x  train: ranks < 2,000, samples 0..19        (train_l1 + train_l4 + train_l20)
-    all arms val: the val stage (1,000 prompts x 4), test: the test stage (1,000 prompts x 20)
-
-All three arms spend 40,000 generations on training. Partial data is fine: an arm keeps the
-prompts whose samples are all present, a split is written once its stage has any chunk, and
-arms_summary.json records which arms are complete. Stage sizes come from each stage's
-stage.json, so runs made with --size_scale are judged against their scaled design.
-
-CLI:
     python -m lenrank.gen.make_arms --gen_dir data/qwen_gen --data_dir data/processed --out_dir data/qwen
 """
 from __future__ import annotations
@@ -44,7 +20,7 @@ READ_COLUMNS = ["prompt_hash", "split", "stage", "rank", "sample_idx", "prompt_l
 
 
 def stage_targets(gen_dir: str | Path) -> dict[str, dict]:
-    """Per stage: target prompt count (from stage.json, else the design) and the design count."""
+    """Prompt count for each stage."""
     out = {}
     for name in STAGE_ORDER:
         cfg = read_stage_config(gen_dir, name) or {}
@@ -67,7 +43,7 @@ def load_rows(gen_dir: str | Path, stages: tuple[str, ...]) -> pd.DataFrame | No
 
 
 def full_prompts(rows: pd.DataFrame, n_prompts: int, k: int) -> pd.DataFrame:
-    """Rows of prompts with rank < n_prompts that have all samples 0..k-1 (and only those samples)."""
+    """Rows of prompts that have every sample."""
     sub = rows[(rows["rank"] < n_prompts) & (rows["sample_idx"] < k)]
     counts = sub.groupby("prompt_hash")["sample_idx"].nunique()
     keep = counts.index[counts.to_numpy() == k]
@@ -75,7 +51,7 @@ def full_prompts(rows: pd.DataFrame, n_prompts: int, k: int) -> pd.DataFrame:
 
 
 def to_arm_schema(rows: pd.DataFrame, prompts: pd.Series) -> pd.DataFrame:
-    """Processed-split schema, ordered by (rank, sample_idx)."""
+    """Convert rows to the processed-split schema."""
     rows = rows.sort_values(["rank", "sample_idx"], kind="mergesort")
     text = prompts.reindex(rows["prompt_hash"].to_numpy())
     if text.isna().any():

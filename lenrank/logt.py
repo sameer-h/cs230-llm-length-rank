@@ -1,16 +1,4 @@
-"""Log-t length distributions for the TIE baseline.
-
-Zheng et al., "Scheduling LLM Inference with Uncertainty-Aware Output Length Predictions"
-(arXiv:2604.00499, 2026) model a prompt's response length as X = exp(mu + sigma * Y) with
-Y ~ Student t(nu), fit (mu, sigma) to repeated generations of each training prompt by maximum
-likelihood with nu fixed at 3.5 (L-BFGS-B), and train a predictor to regress the z-scored
-targets mu and log(1 + sigma) with a mean squared error. This module holds the per-prompt
-fit and the scores of the predicted distribution; lenrank.train --loss tie is the predictor.
-
-A log-t variable has no finite mean, so, as in the paper, lengths are censored at the
-generation cap: the predicted mean is E[min(X, cap)], and CRPS, quantiles and coverage use the
-[1, cap] range and the censoring convention of lenrank.dist and lenrank.gaussian.
-"""
+"""Log-t length distributions for the TIE baseline."""
 from __future__ import annotations
 
 import numpy as np
@@ -22,15 +10,11 @@ from scipy.special import stdtr, stdtrit
 from lenrank.dist import censored_flags
 
 NU = 3.5
-SIGMA_MIN = 1e-3  # lower bound of the fitted and predicted scale (log-length units)
+SIGMA_MIN = 1e-3
 
 
 def fit_one(log_lengths, nu: float = NU) -> tuple[float, float]:
-    """Maximum-likelihood (mu, sigma) of a location-scale t(nu) for one prompt's log lengths.
-
-    With fewer than two distinct values the scale is not identified; the fit is then the mean
-    log length and SIGMA_MIN.
-    """
+    """Fit a log-t to one prompt's log lengths."""
     x = np.asarray(log_lengths, dtype=np.float64).reshape(-1)
     if x.size == 0 or not np.isfinite(x).all():
         raise ValueError("log lengths must be finite and non-empty")
@@ -47,12 +31,7 @@ def fit_one(log_lengths, nu: float = NU) -> tuple[float, float]:
 
 
 def fit_groups(lengths, codes, nu: float = NU) -> tuple[np.ndarray, np.ndarray]:
-    """Per-prompt fits: (mu, sigma), each indexed by prompt code 0..G-1.
-
-    lengths: response lengths in tokens (values below 1 count as 1; capped responses count at
-    their recorded length, as in the paper, which fits the generated lengths as they are).
-    codes: integer prompt id of every row.
-    """
+    """Fit a log-t to each prompt's responses."""
     y = np.log(np.maximum(np.asarray(lengths, dtype=np.float64).reshape(-1), 1.0))
     codes = np.asarray(codes).reshape(-1)
     if codes.shape != y.shape:
@@ -85,7 +64,7 @@ def _validate(mu, sigma) -> tuple[np.ndarray, np.ndarray]:
 
 
 def cdf(mu, sigma, x, nu: float = NU) -> np.ndarray:
-    """P(X <= x) for x > 0; mu and sigma broadcast against x."""
+    """P(X <= x)."""
     return stdtr(nu, (np.log(x) - mu) / sigma)
 
 
@@ -100,7 +79,7 @@ def quantiles(mu, sigma, levels, nu: float = NU) -> np.ndarray:
 
 
 def censored_mean(mu, sigma, cap: float, nu: float = NU, grid_size: int = 1024) -> np.ndarray:
-    """E[min(max(X, 1), cap)] = 1 + integral_1^cap (1 - F(x)) dx."""
+    """Mean length when lengths are capped."""
     mu, sigma = _validate(mu, sigma)
     grid = np.geomspace(1.0, float(cap), grid_size)
     out = np.empty(mu.size)
@@ -111,7 +90,7 @@ def censored_mean(mu, sigma, cap: float, nu: float = NU, grid_size: int = 1024) 
 
 
 def crps(mu, sigma, y, cap: float, censored=None, nu: float = NU, grid_size: int = 2048) -> np.ndarray:
-    """Per-row CRPS on [1, cap] in tokens, with the censoring convention of lenrank.dist.crps."""
+    """CRPS of each row on [1, cap], in tokens."""
     mu, sigma = _validate(mu, sigma)
     y = np.asarray(y, dtype=np.float64).reshape(-1)
     if y.shape != mu.shape:
@@ -126,7 +105,6 @@ def crps(mu, sigma, y, cap: float, censored=None, nu: float = NU, grid_size: int
         target = ((grid[None, :] >= y[s, None]) & ~cens[s, None]).astype(float)
         squared = (F - target) ** 2
         total = trapezoid(squared, grid, axis=1)
-        # Split the grid cell at the observation so the jump of the indicator is exact.
         index = np.clip(np.searchsorted(grid, y[s], side="right") - 1, 0, len(grid) - 2)
         r = np.arange(len(index))
         fy = cdf(mu[s], sigma[s], y[s], nu)
@@ -139,7 +117,7 @@ def crps(mu, sigma, y, cap: float, censored=None, nu: float = NU, grid_size: int
 
 
 def coverage(mu, sigma, y, cap: float, censored, levels, nu: float = NU) -> np.ndarray:
-    """Share of answers inside each central interval; a capped answer counts iff the upper end reaches the cap."""
+    """Share of responses inside each central interval."""
     mu, sigma = _validate(mu, sigma)
     y = np.asarray(y, dtype=np.float64).reshape(-1)
     cens = censored_flags(y, cap, censored)

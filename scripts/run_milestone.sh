@@ -1,29 +1,7 @@
 #!/usr/bin/env bash
-# Pipeline for "Learning Calibrated Response-Length Distributions for Fair LLM Scheduling".
-#
-# Usage:  bash scripts/run_milestone.sh <stage> [<stage> ...]
-#
-# Part A, logged LMSYS replies (one reply per prompt; the milestone's single-draw testbed):
-#   prep          LMSYS-Chat-1M -> filtered, labeled, deduplicated splits
-#   analyze       per-model length stats, caps, label-noise ceiling
-#   logs_train    DistilBERT heads on Vicuna-13B logs (LOG_LOSSES, default: dist l1 mse_log listmle)
-#   logs_eval     CRPS, coverage, Kendall tau and a calibration figure for those runs
-#   extras        cheap reference predictors (prompt length, TF-IDF, random, oracle)
-# Part B, Qwen2.5-1.5B-Instruct generations (the main study's labels):
-#   gen_smoke     20 test prompts x 20 answers into a separate folder, to measure throughput
-#   gen           GEN_STAGES (default: test), resumable; then train_l1 train_l4 train_l20 val
-#   gen_analyze   length stats, between/within-prompt variance, throughput projection
-#   arms          build the 1x / 4x / 20x training arms from the generations
-#   qwen_train    distribution head and L1 on one arm (ARM, default arm_1x); skipped if not built
-#   qwen_eval     metrics on the Qwen test set (20 answers per prompt)
-#
-# Every stage skips work whose outputs already exist, so rerunning after a disconnect resumes.
-#
-# Settings (environment variables):
-#   DATA_DIR, RESULTS_DIR, GEN_DIR, ARMS_DIR      paths (defaults under data/ and results/)
-#   SOURCE, INPUT_GLOB, LABEL_TOKENIZER           data prep (default: hf, gpt2)
-#   ENCODER, MAX_TRAIN, MAX_EVAL, BATCH, EPOCHS, LR, MAX_LEN, SEED, PRECISION, CAP, N_BINS
-#   LOG_LOSSES, QWEN_LOSSES, GEN_STAGES, GEN_BACKEND, GEN_GPU_MEM, GEN_MODEL, GEN_EXTRA, ARM
+# Milestone pipeline: bash scripts/run_milestone.sh <stage> [<stage> ...]
+# Stages are listed in docs/experiments.md. Finished stages are skipped on rerun.
+# Settings are the environment variables below.
 set -euo pipefail
 
 DATA_DIR="${DATA_DIR:-data/processed}"

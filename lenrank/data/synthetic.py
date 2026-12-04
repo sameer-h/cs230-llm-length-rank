@@ -1,38 +1,5 @@
 """Synthetic raw conversations in the LMSYS-Chat-1M parquet schema.
 
-LMSYS-Chat-1M (Zheng et al., "LMSYS-Chat-1M: A Large-Scale Real-World LLM Conversation
-Dataset", ICLR 2024; Hugging Face id `lmsys/lmsys-chat-1m`) is distributed as parquet
-files with the columns
-
-    conversation_id: string
-    model: string
-    conversation: list<struct<content: string, role: string>>
-    turn: int64
-    language: string
-    openai_moderation: list<struct<...>>
-    redacted: bool
-
-The real dataset is gated and cannot be downloaded in offline environments, so this module
-writes small files with the same schema for tests and smoke runs. The generator includes the
-quirks the preparation pipeline must handle:
-
-* several answering models with different length multipliers, plus rare models with only a
-  handful of rows;
-* non-English rows, empty prompts and empty replies;
-* server error strings in place of a reply (the FastChat serving stack used to collect the
-  data emits "NETWORK ERROR DUE TO HIGH TRAFFIC. ..." and "(error_code: N)" suffixes);
-* conversations whose first message is not from the user, and single-message conversations;
-* multi-turn conversations (only the first exchange is used downstream);
-* duplicate prompts: the same prompt answered several times by the same model (with
-  different reply lengths) and by different models, including case, whitespace and Unicode
-  width variants that normalize to the same text;
-* a hard max-new-tokens cap on one model (`CAP_MODEL`), so many of its replies have exactly
-  `CAP_LEN` tokens, which exercises the cap detector in `lenrank.data.analyze`.
-
-Every word comes from `lenrank.testing_utils.VOCAB_WORDS`, so with the tiny word-level test
-tokenizer the reply length in tokens equals the number of generated words.
-
-CLI:
     python -m lenrank.data.synthetic --out_dir data/synthetic_raw --n 5000 --seed 0
 """
 from __future__ import annotations
@@ -64,15 +31,14 @@ RAW_SCHEMA = pa.schema(
 
 class ModelSpec(NamedTuple):
     name: str
-    weight: float  # share of conversations answered by this model
-    mult: float  # multiplier on the median reply length
-    cap: int | None  # hard max-new-tokens cap (in words), or None
+    weight: float
+    mult: float
+    cap: int | None
 
 
 CAP_MODEL = "alpaca-13b"
 CAP_LEN = 128
 
-# Model names follow the LMSYS-Chat-1M model list. The two last entries are rare on purpose.
 MODEL_SPECS: tuple[ModelSpec, ...] = (
     ModelSpec("vicuna-13b", 0.35, 1.0, None),
     ModelSpec("koala-13b", 0.15, 0.7, None),
@@ -84,9 +50,9 @@ MODEL_SPECS: tuple[ModelSpec, ...] = (
     ModelSpec("fastchat-t5-3b", 0.01, 0.6, None),
 )
 
-BASE_LEN = 80.0  # median reply length (words) of a neutral prompt for a model with mult 1
-WORD_EFFECT = 0.5  # log-length shift per long/short cue word (capped at 3 cues each)
-RESAMPLE_SIGMA = 0.5  # log-normal noise: two replies to the same prompt differ by this much
+BASE_LEN = 80.0
+WORD_EFFECT = 0.5
+RESAMPLE_SIGMA = 0.5
 MAX_REPLY_LEN = 3000
 
 NON_ENGLISH = ("Portuguese", "Spanish", "Chinese", "Russian", "German", "French", "unknown")
@@ -98,7 +64,6 @@ ERROR_REPLIES = (
 )
 EMPTY_TEXTS = ("", " ", "\n\n")
 
-# Probabilities of each quirk (drawn independently per conversation).
 P_NON_ENGLISH = 0.12
 P_ERROR = 0.03
 P_EMPTY_REPLY = 0.02
@@ -106,8 +71,8 @@ P_EMPTY_PROMPT = 0.005
 P_ASSISTANT_FIRST = 0.01
 P_SINGLE_MESSAGE = 0.005
 P_MULTI_TURN = 0.25
-P_COMMON_PROMPT = 0.30  # draw the prompt from a Zipf-weighted pool of generic prompts
-P_VARIANT = 0.30  # surface variant (case, whitespace, full-width) of a common prompt
+P_COMMON_PROMPT = 0.30
+P_VARIANT = 0.30
 COMMON_POOL_SIZE = 300
 
 
@@ -149,8 +114,6 @@ def make_synthetic_lmsys(n: int = 5000, seed: int = 0) -> pa.Table:
     weights = np.array([m.weight for m in MODEL_SPECS], dtype=float)
     model_idx = rng.choice(len(MODEL_SPECS), size=n, p=weights / weights.sum())
 
-    # Pool of short, generic prompts drawn with Zipf weights: in real chat logs the most
-    # repeated prompts are greetings and short questions.
     pool_rng = np.random.default_rng(seed + 10_007)
     pool = [_words(pool_rng, k) for k in pool_rng.integers(1, 7, size=COMMON_POOL_SIZE)]
     zipf = 1.0 / np.arange(1, COMMON_POOL_SIZE + 1) ** 1.1
@@ -163,7 +126,7 @@ def make_synthetic_lmsys(n: int = 5000, seed: int = 0) -> pa.Table:
     non_english = rng.random(n) < P_NON_ENGLISH
     lang_choice = rng.integers(0, len(NON_ENGLISH), size=n)
     is_error = rng.random(n) < P_ERROR
-    error_kind = rng.integers(0, len(ERROR_REPLIES) + 2, size=n)  # last two: partial reply kinds
+    error_kind = rng.integers(0, len(ERROR_REPLIES) + 2, size=n)
     empty_reply = rng.random(n) < P_EMPTY_REPLY
     empty_prompt = rng.random(n) < P_EMPTY_PROMPT
     assistant_first = rng.random(n) < P_ASSISTANT_FIRST
@@ -198,9 +161,9 @@ def make_synthetic_lmsys(n: int = 5000, seed: int = 0) -> pa.Table:
             if k < len(ERROR_REPLIES):
                 reply = ERROR_REPLIES[k]
             elif k == len(ERROR_REPLIES):
-                reply = f"{half}\n\n(error_code: 4)"  # stream failed after a partial reply
+                reply = f"{half}\n\n(error_code: 4)"
             else:
-                reply = f"{half} ▌"  # interrupted stream, cursor glyph left in place
+                reply = f"{half} ▌"
         elif empty_reply[i]:
             reply = EMPTY_TEXTS[i % len(EMPTY_TEXTS)]
 
@@ -235,11 +198,7 @@ def make_synthetic_lmsys(n: int = 5000, seed: int = 0) -> pa.Table:
 
 
 def write_synthetic(out_dir: str | Path, n: int = 5000, seed: int = 0, n_files: int = 3) -> list[Path]:
-    """Write `n` synthetic conversations split over `n_files` parquet files; return their paths.
-
-    File names mimic the Hugging Face layout (`train-00000-of-00003.parquet`). Each file has
-    several row groups so streaming readers are exercised.
-    """
+    """Write `n` synthetic conversations split over `n_files` parquet files; return their paths."""
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     table = make_synthetic_lmsys(n=n, seed=seed)

@@ -1,64 +1,5 @@
 """Answer LMSYS-Chat-1M prompts with Qwen2.5-1.5B-Instruct, in resumable chunks.
 
-Implements the nested generation design in `lenrank.gen` (stages test, train_l1, train_l4,
-train_l20, val). Each prompt is formatted with the model's own chat template as a single user
-message plus the generation prompt; for Qwen2.5 the template inserts its default system
-prompt, which we keep because it is the model's default deployment (Qwen Team, "Qwen2.5
-Technical Report", arXiv:2412.15115, 2024). Sampling uses the model's generation_config
-(temperature, top-p, top-k, repetition penalty) with at most --max_tokens new tokens.
-
-Backends
-    vllm  vLLM offline inference (Kwon et al., "Efficient Memory Management for Large Language
-          Model Serving with PagedAttention", SOSP 2023): `LLM(...)`,
-          `llm.get_default_sampling_params()` (the generation_config defaults) and one
-          `llm.generate` call per chunk. Each prompt is one request with n samples, so its
-          samples share the prompt's KV cache instead of recomputing it (parallel sampling
-          over PagedAttention blocks; prefix caching in current vLLM). A T4 (compute
-          capability 7.5) has no bfloat16, so the default dtype is float16.
-    hf    Hugging Face transformers `generate` (batched, left padding, sampling). Much slower;
-          used when vLLM is missing or fails to start.
-    auto  vLLM when it is installed and a CUDA GPU is visible, otherwise (or when vLLM fails
-          to initialize) the hf backend; the reason is printed. The hf backend refuses to
-          run on a CPU unless --device cpu is given.
-
-Prompt selection. Prompts of a split are deduplicated by prompt_hash and permuted with
---seed (`lenrank.gen.unique_prompts`). Prompts whose chat-formatted input exceeds
---max_prompt_tokens Qwen tokens are skipped (and counted) and the next ones taken, so stage
-sizes stay exact; `rank` is the position among the kept prompts. The kept list is frozen in
-<out_dir>/prompts_<split>.parquet the first time it is built, so ranks never shift between
-sessions. --max_prompt_tokens + --max_tokens must fit in --max_model_len.
-
-Reproducibility. With vLLM every request gets its own seed, derived from (--seed, stage,
-prompt_hash); vLLM gives the k-th sample of a request seed + k. Samples therefore do not
-depend on chunking or batching up to floating-point nondeterminism of batched fp16 kernels,
-and the stages draw fresh samples for the same prompt because the stage name enters the
-seed. The hf backend seeds each batch from (--seed, stage, chunk, batch).
-
-Lengths. resp_len counts every generated token including the end-of-turn token when the
-model stopped on its own, i.e. the number of decode steps, as len(CompletionOutput.token_ids)
-in vLLM. A response is censored when generation hit the cap: finish_reason == 'length' or
-resp_len >= --max_tokens.
-
-Outputs in --out_dir
-    <stage>/chunk_<k:05d>.parquet  one row per response:
-        prompt_hash str, split str, stage str, rank int32, sample_idx int32,
-        prompt_len_qwen int32 (Qwen tokens of the raw prompt, no template),
-        input_len int32 (tokens fed to the model, chat template included),
-        resp_len int32, finish_reason str ('stop' | 'length'), censored bool,
-        response str (only with --save_text, the default).
-        Chunk k holds ranks [k * chunk_prompts, (k + 1) * chunk_prompts); chunk_prompts
-        defaults to ceil(--chunk_gens / samples per prompt), e.g. 200 prompts for the test
-        stage. Files are written atomically; existing complete chunks are skipped, so rerunning
-        the same command after a disconnect resumes.
-    <stage>/stage.json        stage definition and the settings that determine its content
-    prompts_<split>.parquet   kept prompts in rank order (rank, prompt_hash, prompt_len_qwen,
-                              input_len) + prompts_<split>.json (counts of skipped prompts)
-    throughput.csv            one row per chunk: stage, chunk, n_gen, output_tokens, seconds
-                              (generation call), tokens_per_s, gens_per_s, and more
-    sessions.jsonl            one line per run: backend, fallback reason, device, startup
-                              time, library versions, arguments
-
-CLI:
     python -m lenrank.gen.generate --data_dir data/processed --out_dir data/qwen_gen --stage test
 """
 from __future__ import annotations
@@ -105,8 +46,8 @@ from lenrank.gen import (
     unique_prompts,
 )
 
-TOKENIZE_BLOCK = 4096  # prompts tokenized per step while building the prompt list
-SEED_MOD = 2**31 - 1024  # request seeds stay below 2**31 even after vLLM adds the sample index
+TOKENIZE_BLOCK = 4096
+SEED_MOD = 2**31 - 1024
 VLLM_DTYPE = {"float16": "half", "bfloat16": "bfloat16", "float32": "float32", "auto": "auto"}
 CENSOR_WARN_SHARE = 0.5
 
@@ -129,11 +70,8 @@ def _fmt_dur(seconds: float) -> str:
 
 
 def model_id(name: str) -> str:
-    """Model identity used in settings checks: a Hub id and a local copy compare equal."""
+    """Model name used when checking settings."""
     return Path(str(name).rstrip("/")).name.lower()
-
-
-# ----------------------------------------------------------------------------- seeds
 
 
 def _hash_int(text: str) -> int:
@@ -141,15 +79,12 @@ def _hash_int(text: str) -> int:
 
 
 def request_seeds(seed: int, stage: str, prompt_hashes) -> np.ndarray:
-    """One sampling seed per request, a function of (seed, stage, prompt_hash) only."""
+    """One sampling seed per request."""
     return np.array([_hash_int(f"{seed}|{stage}|{h}") % SEED_MOD for h in prompt_hashes], dtype=np.int64)
 
 
 def batch_seed(seed: int, stage: str, chunk: int, batch: int) -> int:
     return _hash_int(f"{seed}|{stage}|chunk{chunk}|batch{batch}") % SEED_MOD
-
-
-# ----------------------------------------------------------------------------- prompts
 
 
 def chat_texts(tokenizer, prompts: list[str]) -> list[str]:
@@ -161,12 +96,7 @@ def chat_texts(tokenizer, prompts: list[str]) -> list[str]:
 
 
 def encode_prompts(tokenizer, prompts: list[str]) -> tuple[list[list[int]], np.ndarray, np.ndarray]:
-    """Chat-formatted input ids, their lengths, and the raw prompt lengths (Qwen tokens).
-
-    The template is rendered to text and tokenized without extra special tokens, which is
-    what `apply_chat_template(tokenize=True)` does and works the same in transformers 4.x
-    and 5.x (whose tokenize=True return type differs).
-    """
+    """Chat-formatted input ids, their lengths, and the raw prompt lengths (Qwen tokens)."""
     if not prompts:
         return [], np.zeros(0, np.int64), np.zeros(0, np.int64)
     ids = tokenizer(chat_texts(tokenizer, prompts), add_special_tokens=False)["input_ids"]
@@ -192,12 +122,7 @@ def _write_json_atomic(obj: dict, path: Path) -> None:
 
 
 def prompt_manifest(out_dir: Path, pool: pd.DataFrame, split: str, need: int, tokenizer, args) -> pd.DataFrame:
-    """Kept prompts of `split` in rank order, extended (never reordered) until `need` exist.
-
-    pool: output of `unique_prompts` (permuted). A prompt is kept when its chat-formatted
-    input has at most --max_prompt_tokens tokens. The list and the scan position are saved,
-    so later sessions reuse exactly the same ranks.
-    """
+    """The fixed list of prompts for a split, in order."""
     path = out_dir / f"prompts_{split}.parquet"
     meta_path = out_dir / f"prompts_{split}.json"
     key = {"split": split, "seed": args.seed, "model_id": model_id(args.model),
@@ -242,24 +167,17 @@ def prompt_manifest(out_dir: Path, pool: pd.DataFrame, split: str, need: int, to
     return man
 
 
-# ----------------------------------------------------------------------------- backends
-
-
 @dataclass
 class GenOutput:
-    """Per prompt p and sample k: generated length, finish reason, decoded text."""
+    """Generated responses and their lengths."""
 
-    resp_len: np.ndarray  # int64 [P, n]
-    finish_reason: np.ndarray  # object [P, n]
-    text: np.ndarray  # object [P, n]
+    resp_len: np.ndarray
+    finish_reason: np.ndarray
+    text: np.ndarray
 
 
 def trim_generated(gen: np.ndarray, stop_ids) -> tuple[np.ndarray, np.ndarray]:
-    """Lengths of generated rows up to and including their first stop token.
-
-    gen: [B, T] new tokens from `generate` (finished rows are padded after their stop token).
-    Returns (length, stopped); rows without a stop token ran to the end (length T).
-    """
+    """Lengths of generated rows up to and including their first stop token."""
     is_stop = np.isin(gen, np.asarray(list(stop_ids)))
     stopped = is_stop.any(axis=1)
     length = np.where(stopped, is_stop.argmax(axis=1) + 1, gen.shape[1])
@@ -267,7 +185,7 @@ def trim_generated(gen: np.ndarray, stop_ids) -> tuple[np.ndarray, np.ndarray]:
 
 
 def _transformers_dtype_kwarg() -> str:
-    """`dtype` replaced `torch_dtype` in from_pretrained in transformers 4.56."""
+    """Name of the dtype argument for this transformers version."""
     import transformers
     from packaging.version import Version
 
@@ -288,7 +206,7 @@ def _resolve_device(name: str):
 
 
 class HFBackend:
-    """Batched sampling with transformers `generate` (left padding, generation_config defaults)."""
+    """Batched sampling with transformers generate."""
 
     name = "hf"
 
@@ -335,13 +253,13 @@ class HFBackend:
         return {k: getattr(c, k, None) for k in ("temperature", "top_p", "top_k", "repetition_penalty", "max_new_tokens")}
 
     def generate(self, input_ids: list[list[int]], n: int, seeds, batch_seeds: Callable[[int], int]) -> GenOutput:
-        """Sample n responses per prompt; `seeds` (per request) is unused, batch b is seeded by batch_seeds(b)."""
+        """Sample n responses per prompt."""
         import torch
 
         n_prompts = len(input_ids)
         lens = np.fromiter(map(len, input_ids), dtype=np.int64, count=n_prompts)
-        p_of = np.repeat(np.arange(n_prompts), n)  # item -> prompt; items are (prompt, sample)
-        order = np.argsort(-lens[p_of], kind="stable")  # similar lengths share a batch; longest first
+        p_of = np.repeat(np.arange(n_prompts), n)
+        order = np.argsort(-lens[p_of], kind="stable")
         resp_len = np.zeros(p_of.size, np.int64)
         stopped = np.zeros(p_of.size, bool)
         text = np.empty(p_of.size, dtype=object)
@@ -372,7 +290,7 @@ class HFBackend:
 
 
 class VLLMBackend:
-    """vLLM offline inference; one request per prompt with n samples (Kwon et al., SOSP 2023)."""
+    """Offline inference with vLLM."""
 
     name = "vllm"
 
@@ -392,7 +310,6 @@ class VLLMBackend:
         if args.attention_backend:
             kwargs["attention_backend"] = args.attention_backend
         self.llm = LLM(**kwargs)
-        # The model's generation_config.json defaults (temperature, top_p, top_k, repetition penalty).
         self.base = self.llm.get_default_sampling_params()
         self.base.max_tokens = int(args.max_tokens)
         self.max_tokens = int(args.max_tokens)
@@ -415,13 +332,13 @@ class VLLMBackend:
         return sp
 
     def generate(self, input_ids: list[list[int]], n: int, seeds, batch_seeds: Callable[[int], int]) -> GenOutput:
-        """One request per prompt with n samples; request p is seeded with seeds[p] (None: engine seed only)."""
+        """Sample n responses per prompt."""
         prompts = [{"prompt_token_ids": list(map(int, ids))} for ids in input_ids]
         if seeds is None:
             params = self._params(n, None)
         else:
             params = [self._params(n, s) for s in seeds]
-        outs = self.llm.generate(prompts, params, use_tqdm=True)  # returned in input order
+        outs = self.llm.generate(prompts, params, use_tqdm=True)
         n_prompts = len(input_ids)
         resp_len = np.zeros((n_prompts, n), np.int64)
         finish = np.empty((n_prompts, n), dtype=object)
@@ -442,11 +359,7 @@ def _vllm_installed() -> bool:
 
 
 def _cuda_available() -> bool:
-    """Whether an NVIDIA GPU is visible, asked of nvidia-smi rather than torch.
-
-    torch.cuda.is_available() initializes the CUDA driver in this process, and CUDA does not
-    survive fork(), which vLLM may use to start its engine process.
-    """
+    """Whether an NVIDIA GPU is visible (asks nvidia-smi)."""
     exe = shutil.which("nvidia-smi")
     if exe is None:
         return False
@@ -469,7 +382,7 @@ def _release_cuda_memory() -> None:
 
 
 def init_backend(args, tokenizer):
-    """Return (backend, fallback_reason). --backend auto falls back to hf with a printed reason."""
+    """Load the generation backend."""
     reason = None
     if args.backend in ("auto", "vllm"):
         if args.backend == "auto" and not _vllm_installed():
@@ -479,7 +392,7 @@ def init_backend(args, tokenizer):
         else:
             try:
                 return VLLMBackend(args), None
-            except Exception as exc:  # unsupported GPU, out of memory, broken install, ...
+            except Exception as exc:
                 if args.backend == "vllm":
                     raise
                 reason = f"vLLM failed to start ({type(exc).__name__}: {str(exc).strip()[:500]})"
@@ -499,11 +412,8 @@ def _versions() -> dict:
     return out
 
 
-# ----------------------------------------------------------------------------- chunks
-
-
 def stage_settings(stage: Stage, args) -> dict:
-    """Settings that determine a stage's content; a rerun with other values is refused."""
+    """Settings that define a stage's output."""
     chunk_prompts = int(args.chunk_prompts) if args.chunk_prompts else max(1, math.ceil(args.chunk_gens / stage.n_samples))
     return {
         "model_id": model_id(args.model),
@@ -529,16 +439,12 @@ def chunk_path(out_dir: Path, stage: str, k: int) -> Path:
 
 
 def chunk_complete(path: Path, r0: int, r1: int, stage: Stage, settings_hash: str) -> bool:
-    """A chunk counts as done when it covers ranks [r0, r1) with every sample of the stage.
-
-    A chunk written by an earlier run with a smaller --limit_prompts covers fewer ranks and
-    is regenerated; a chunk that covers more (written without a limit) is kept.
-    """
+    """Whether a chunk file is finished."""
     if not path.exists():
         return False
     try:
         meta = read_chunk_meta(path)
-    except Exception:  # unreadable footer: rewrite the chunk
+    except Exception:
         return False
     if meta.get("settings_hash") not in (None, settings_hash):
         raise SystemExit(f"[gen] {path} was generated with different settings; use a new --out_dir")
@@ -561,12 +467,18 @@ def rows_on_disk(out_dir: Path, stage: str) -> int:
 
 
 def check_stage_config(out_dir: Path, stage: Stage, settings: dict, args) -> dict:
-    """Write <stage>/stage.json, refusing to mix settings within one stage directory."""
+    """Write the stage settings file, or stop if the settings changed."""
     sdir = out_dir / stage.name
     sdir.mkdir(parents=True, exist_ok=True)
     path = sdir / STAGE_CONFIG
+    saved = None
     if path.exists():
-        old = json.loads(path.read_text()).get("settings", {})
+        try:
+            saved = json.loads(path.read_text())
+        except ValueError:
+            saved = None
+    if saved is not None:
+        old = saved.get("settings", {})
         diffs = {k: (old.get(k), v) for k, v in settings.items() if old.get(k) != v}
         if diffs:
             raise SystemExit(f"[gen] {sdir} holds output made with different settings {diffs} (saved, current); "
@@ -580,8 +492,18 @@ def check_stage_config(out_dir: Path, stage: Stage, settings: dict, args) -> dic
         "settings": settings, "settings_hash": _settings_hash(settings),
         "model": args.model, "max_model_len": args.max_model_len, "updated_utc": _utc_now(),
     }
+    same = lambda c: {k: v for k, v in c.items() if k != "updated_utc"}
+    if saved is not None and same(saved) == same(cfg):
+        return saved
     _write_json_atomic(cfg, path)
     return cfg
+
+
+def write_stage_configs(args) -> list[dict]:
+    """Write the stage settings files without generating anything."""
+    out_dir = Path(args.out_dir).expanduser()
+    return [check_stage_config(out_dir, STAGES[name], stage_settings(STAGES[name], args), args)
+            for name in expand_stages(args.stage)]
 
 
 def _append_csv(row: dict, path: Path) -> None:
@@ -595,7 +517,7 @@ def _append_jsonl(obj: dict, path: Path) -> None:
 
 def chunk_frame(stage: Stage, r0: int, r1: int, hashes: np.ndarray, prompt_len: np.ndarray, input_len: np.ndarray,
                 out: GenOutput, max_tokens: int, save_text: bool) -> pd.DataFrame:
-    """Rows of one chunk (prompt-major, then sample) in the output schema."""
+    """Rows of one chunk in the output schema."""
     n = stage.n_samples
     resp_len = out.resp_len.reshape(-1)
     finish = pd.Series(out.finish_reason.reshape(-1)).fillna("unknown").astype(str).to_numpy()
@@ -616,17 +538,14 @@ def chunk_frame(stage: Stage, r0: int, r1: int, hashes: np.ndarray, prompt_len: 
     return df
 
 
-# ----------------------------------------------------------------------------- driver
-
-
 def expand_stages(names: list[str]) -> list[str]:
     if "all" in names:
         return list(STAGE_ORDER)
-    return [s for s in STAGE_ORDER if s in names]  # always in design order
+    return [s for s in STAGE_ORDER if s in names]
 
 
 def run(args, on_chunk_complete: Callable[[Path], None] | None = None) -> dict:
-    """Run requested stages, optionally notifying a caller after each persisted chunk."""
+    """Run the requested stages."""
     out_dir = Path(args.out_dir).expanduser()
     out_dir.mkdir(parents=True, exist_ok=True)
     if args.max_prompt_tokens + args.max_tokens > args.max_model_len:
@@ -634,7 +553,6 @@ def run(args, on_chunk_complete: Callable[[Path], None] | None = None) -> dict:
                          f"must not exceed --max_model_len ({args.max_model_len})")
     stages = expand_stages(args.stage)
 
-    # Plan from file metadata only, so a finished run never loads the tokenizer or the model.
     plan = []
     for name in stages:
         st = STAGES[name]
@@ -644,6 +562,14 @@ def run(args, on_chunk_complete: Callable[[Path], None] | None = None) -> dict:
         ranges = chunk_ranges(n_run, settings["chunk_prompts"])
         todo = [k for k, (r0, r1) in enumerate(ranges)
                 if not chunk_complete(chunk_path(out_dir, name, k), r0, r1, st, cfg["settings_hash"])]
+        if getattr(args, "shard", None):
+            try:
+                shard, n_shards = (int(v) for v in str(args.shard).split("/"))
+            except ValueError:
+                shard, n_shards = -1, 0
+            if not 0 <= shard < n_shards:
+                raise SystemExit(f"[gen] --shard must be i/n with 0 <= i < n, got {args.shard}")
+            todo = [k for k in todo if k % n_shards == shard]
         plan.append({"stage": st, "settings": settings, "hash": cfg["settings_hash"], "n_run": n_run,
                      "ranges": ranges, "todo": todo})
         log(f"{name}: {n_run:,} prompts x {st.n_samples} sample{'s' * (st.n_samples > 1)} in {len(ranges)} chunk{'s' * (len(ranges) != 1)} of "
@@ -656,7 +582,6 @@ def run(args, on_chunk_complete: Callable[[Path], None] | None = None) -> dict:
         return summary
     summary["nothing_to_do"] = False
 
-    # Remaining work for ETAs: the design (scaled by --size_scale), whatever this run covers.
     done_rows = {s: rows_on_disk(out_dir, s) for s in STAGE_ORDER}
     target_rows = {s: stage_target(STAGES[s], args.size_scale) * STAGES[s].n_samples for s in STAGE_ORDER}
 
@@ -777,6 +702,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="generations per output chunk; chunk_prompts = ceil(chunk_gens / samples per prompt)")
     p.add_argument("--chunk_prompts", type=int, default=None, help="prompts per chunk (overrides --chunk_gens)")
     p.add_argument("--limit_prompts", type=int, default=None, help="cap every stage at this many prompts (smoke tests)")
+    p.add_argument("--shard", default=None,
+                   help="i/n: write only chunks whose index k has k %% n == i, so n workers can share one --out_dir "
+                        "(build the prompt list once before starting them)")
     p.add_argument("--size_scale", type=float, default=1.0,
                    help="scale all stage sizes (rounded up), keeping the nesting; for rehearsals and tests")
     p.add_argument("--seed", type=int, default=0)

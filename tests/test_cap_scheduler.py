@@ -12,7 +12,7 @@ import pytest
 from scipy.special import ndtr
 
 from lenrank import dist as distmod
-from lenrank import sched_study as ss
+from lenrank import cap_sched as ss
 from lenrank.sim import batching as bt
 from lenrank.sim import gittins as gt
 from lenrank.sim.simulator import simulate_queue
@@ -307,7 +307,7 @@ def test_cli_runs_saved_predictions_and_combine_only(study):
     root, request = study
     file = root / "request.json"
     file.write_text(json.dumps(request))
-    command = [sys.executable, "-m", "lenrank.sched_study", "--request", str(file), "--root", str(root)]
+    command = [sys.executable, "-m", "lenrank.cap_sched", "--request", str(file), "--root", str(root)]
     completed = subprocess.run(command + ["--out_dir", str(root / "cli"), "--models", "g"],
                                capture_output=True, text=True)
     assert completed.returncode == 0, completed.stderr

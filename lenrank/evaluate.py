@@ -1,18 +1,7 @@
-"""Score saved predictions: ranking metrics and simulated scheduling latency.
+"""Score saved predictions.
 
-Reads `results/preds/<run>/<split>.parquet` for each run, aligns every run on the same
-rows (intersection of conversation ids for the chosen model), then reports
-
-* ranking metrics per run and model (Kendall tau-b, pairwise and length-weighted
-  pairwise accuracy, normalized batch regret), and
-* mean / p90 latency of a single non-preemptive server under Poisson arrivals for
-  first-come-first-served, each run's predicted-shortest-first order, and the oracle,
-  with paired bootstrap intervals for selected method comparisons.
-
-Usage:
     python -m lenrank.evaluate --preds_dir results/preds --model vicuna-13b \
-        --runs db_l1 db_listmle db_dist \
-        --compare db_dist:db_l1 --out_dir results/eval
+        --runs db_l1 db_listmle db_dist --compare db_dist:db_l1 --out_dir results/eval
 """
 from __future__ import annotations
 
@@ -26,7 +15,6 @@ import pandas as pd
 from lenrank.metrics import summarize
 from lenrank.sim.simulator import paired_bootstrap_ci, run_experiment
 
-# Display names for figures and tables. Unknown run names are shown as-is.
 DISPLAY = {
     "fcfs": "FCFS",
     "oracle": "Oracle",
@@ -42,7 +30,6 @@ DISPLAY = {
     "db_pairwise_weighted": "DistilBERT, weighted pairwise",
 }
 
-# Fixed categorical order (validated palette); FCFS and oracle are neutral references.
 PALETTE = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#6250d6", "#e34948"]
 REFERENCE_STYLE = {
     "fcfs": dict(color="#52514e", linestyle="--"),
@@ -99,7 +86,6 @@ def summarize_sim(raw: pd.DataFrame) -> pd.DataFrame:
     orac = ref.xs("oracle", level="method")["mean_latency"]
     agg["mean_vs_fcfs"] = agg["mean_latency"] / agg["load"].map(fcfs)
     agg["mean_vs_oracle"] = agg["mean_latency"] / agg["load"].map(orac)
-    # Share of the FCFS-to-oracle gap a method closes (1 = oracle, 0 = FCFS).
     gap = agg["load"].map(fcfs) - agg["load"].map(orac)
     agg["gap_closed"] = (agg["load"].map(fcfs) - agg["mean_latency"]) / gap
     return agg
@@ -141,7 +127,7 @@ def plot_latency(summary: pd.DataFrame, methods: list[str], out: Path) -> None:
 
 
 def latex_table(rank: pd.DataFrame, summary: pd.DataFrame, model: str, load: float, runs: list[str]) -> str:
-    """Booktabs rows: tau, weighted pairwise accuracy, mean and p90 latency vs oracle."""
+    """Table rows for the report."""
     r = rank[rank["model"] == model].set_index("run")
     s = summary[np.isclose(summary["load"], load)].set_index("method")
     lines = []
@@ -181,7 +167,7 @@ def main(argv: list[str] | None = None) -> None:
     lengths, scores, n_max = align(frames, args.model)
     if len(lengths) < n_max:
         print(f"[warn] aligned on {len(lengths)} of {n_max} rows (runs cover different rows)")
-    scores.pop("oracle", None)  # the simulator adds the oracle itself
+    scores.pop("oracle", None)
     raw = run_experiment(lengths, scores, loads=args.loads, n_requests=args.n_requests,
                          n_seeds=args.n_seeds, seed=args.seed)
     raw.to_csv(args.out_dir / "sim_raw.csv", index=False)

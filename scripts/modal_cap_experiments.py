@@ -167,7 +167,7 @@ def train_remote(spec, source, resume=False):
 
 @app.function(image=image, cpu=4, memory=16384, timeout=24 * 60 * 60, volumes={"/data": volume})
 def schedule_remote(request, policies, output, reuse):
-    from lenrank.sched_study import main
+    from lenrank.cap_sched import main
     volume.reload()
     path = ROOT / "sched_studies" / _name(output)
     request_path = path.with_suffix(".request.json")

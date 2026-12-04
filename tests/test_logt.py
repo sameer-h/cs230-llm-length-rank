@@ -1,4 +1,4 @@
-"""Tests for lenrank.logt (the TIE baseline's log-t distribution) and lenrank.train --loss tie."""
+"""Tests for the log-t distribution and the TIE head."""
 from __future__ import annotations
 
 import numpy as np
@@ -25,7 +25,7 @@ def test_fit_recovers_parameters_and_handles_degenerate_prompts():
     assert logt.fit_one([2.5]) == (2.5, logt.SIGMA_MIN)
     lengths = np.concatenate([sample(4.0, 0.2, 400, rng), sample(6.0, 0.6, 400, rng), [7.0]])
     codes = np.concatenate([np.zeros(400, int), np.full(400, 2), [1]])
-    perm = rng.permutation(len(codes))  # rows of a prompt need not be contiguous
+    perm = rng.permutation(len(codes))
     m, s = logt.fit_groups(lengths[perm], codes[perm])
     assert m[0] == pytest.approx(4.0, abs=0.05) and s[0] == pytest.approx(0.2, abs=0.04)
     assert m[2] == pytest.approx(6.0, abs=0.12) and s[2] == pytest.approx(0.6, abs=0.1)
@@ -52,15 +52,12 @@ def test_crps_matches_the_sample_definition_and_the_point_limit():
     mu, sigma, y = 5.5, 0.7, np.array([20.0, 300.0, 1500.0, 2048.0])
     x = np.clip(sample(mu, sigma, 200000, rng), 1.0, CAP)
     x2 = np.clip(sample(mu, sigma, 200000, rng), 1.0, CAP)
-    # CRPS = E|X - y| - 0.5 E|X - X'| for the forecast clipped to [1, cap] (Gneiting and Raftery 2007).
     expected = np.abs(x[None, :] - np.minimum(y, CAP)[:, None]).mean(axis=1) - 0.5 * np.abs(x - x2).mean()
     got = logt.crps(np.full(4, mu), np.full(4, sigma), y, CAP)
     np.testing.assert_allclose(got[:3], expected[:3], rtol=0.02)
-    # A capped answer is scored as "at least the cap": integral of F^2, never above the uncensored score at the cap.
     grid = np.geomspace(1, CAP, 20001)
     f2 = logt.cdf(mu, sigma, grid) ** 2
     assert got[3] == pytest.approx(np.sum(0.5 * (f2[1:] + f2[:-1]) * np.diff(grid)), rel=1e-3)
-    # A very narrow forecast is a point forecast: CRPS is the absolute error.
     narrow = logt.crps(np.full(3, np.log(200.0)), np.full(3, 1e-3), np.array([50.0, 200.0, 900.0]), CAP)
     np.testing.assert_allclose(narrow, [150.0, 0.0, 700.0], atol=0.5)
     np.testing.assert_allclose(narrow, D.crps(np.full(3, 200.0), np.array([50.0, 200.0, 900.0]), None, CAP, reduction="none"), atol=0.5)
@@ -86,7 +83,7 @@ def test_parameters_inverts_the_target_transform():
 
 @pytest.fixture(scope="module")
 def multi(tmp_path_factory):
-    """Splits with 5 answers per prompt, in the arm schema."""
+    """Splits with 5 answers per prompt."""
     root = tmp_path_factory.mktemp("tie")
     enc = build_tiny_encoder(root / "enc")
     rng = np.random.default_rng(5)
@@ -110,7 +107,7 @@ def test_tie_head_trains_selects_and_is_scored(multi):
     meta = res["meta"]
     tie = meta["tie"]
     assert tie["nu"] == logt.NU and tie["n_prompts"] == 240 and tie["answers_per_prompt"] == 5 and tie["share_at_sigma_min"] < 0.05
-    assert 0.1 < np.expm1(tie["s_mean"]) < 1.0  # the fitted scales are near the simulated 0.35
+    assert 0.1 < np.expm1(tie["s_mean"]) < 1.0
     hist = pd.read_csv(f"{res['run_dir']}/val_history.csv")
     assert list(hist.columns) == ["step", "kendall_tau_b", "weighted_pairwise_acc", "val_crps"]
     assert meta["selection"]["selected_epoch"] == int(hist["val_crps"].to_numpy().argmin()) + 1
@@ -125,6 +122,5 @@ def test_tie_head_trains_selects_and_is_scored(multi):
     assert metrics["kind"] == "logt" and metrics["n_prompts"] == 60 and metrics["responses_per_prompt"] == 5
     assert metrics["crps"] == pytest.approx(meta["test_dist_metrics"]["crps"]) and metrics["kendall_tau_b"] > 0.3
     assert metrics["coverage_90"] == pytest.approx(meta["test_dist_metrics"]["coverage_90"])
-    # Learns something: better than predicting one constant length for every prompt.
     y = pred["resp_len"].to_numpy(float)
     assert metrics["crps"] < np.abs(y - np.median(y)).mean()

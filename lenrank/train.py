@@ -1,55 +1,8 @@
-"""Fine-tune a DistilBERT response-length predictor (distribution head, regressor or ranker).
-
-One run trains one predictor (per-model predictors are separate runs). The encoder scores a
-prompt; higher score = longer predicted response; the scheduler serves the lowest score first.
-
-Example:
-    python -m lenrank.train --data_dir data/processed --models vicuna-13b \
-        --loss dist --run_name db_dist --out_dir results/preds
-
-Outputs in <out_dir>/<run_name>/:
-    val.parquet, test.parquet   predictions on the FULL val and test splits of the selected
-                                models (conversation_id, model, prompt_len, resp_len, score)
-    meta.json                   method, loss, models, args, timing, device, throughput
-    train_log.csv               step, epoch, loss, lr, elapsed_s
-    val_history.csv             step, kendall_tau_b, weighted_pairwise_acc (monitoring subset)
-    model.pt                    only with --save_model
-
-TIE baseline (--loss tie; Zheng et al., arXiv:2604.00499): the head regresses the z-scored
-parameters of a log-t distribution fitted to each training prompt's answers (lenrank.logt), so
-the training split needs several answers per prompt. Its prediction files add prompt_hash,
-censored, pred_logt_mu, pred_logt_sigma, pred_mean (the mean censored at --cap, = score) and
-the same quantile columns as the distribution head; val_history.csv adds val_crps.
-
---select_best val_crps evaluates validation after every epoch, keeps the weights of the epoch
-with the lowest validation CRPS and writes the predictions, model.pt and the final metrics from
-those weights (meta.json records the choice under "selection"); --patience stops early.
-
-The opt-in gaussian_censored and lognormal_censored heads use full token-density NLL
-for completed responses and log survival at censored thresholds. Their saved scores and
-quantiles describe lengths clipped to [1, cap]; selected checkpoints are always retained.
-
-Distribution head (--loss dist): the head outputs probabilities over --n_bins length bins
-(log-spaced finite bins over [1, --cap) plus an overflow bin, see lenrank.dist) trained with
-a censored negative log-likelihood. Its prediction files add prompt_hash, censored and
-pred_mean, pred_median, pred_q05, pred_q10, pred_q90, pred_q95 (tokens), with
-score = pred_mean, and <split>_probs.npy holds the float32 [N, n_bins] probabilities in
-the same row order. val_history.csv adds val_nll and val_crps.
-Point regressors (--loss l1, SSJF-style L1 on length / train mean; --loss mse_log) add
-prompt_hash, censored and pred_len (tokens); l1 runs also log val_crps. A `censored`
-column in the data is used when present; otherwise rows with resp_len >= --cap are censored.
-
-Precision: bf16 autocast on CUDA GPUs that support it, fp16 autocast + GradScaler on older
-CUDA GPUs (e.g. T4), fp32 on Apple MPS and CPU. Optimization follows standard BERT
-fine-tuning (Devlin et al. 2019): AdamW (Loshchilov and Hutter 2019) without weight decay on
-biases and LayerNorm, linear warmup then linear decay, gradient clipping at 1.0.
-"""
+"""Fine-tune DistilBERT to predict response length."""
 from __future__ import annotations
 
 import os
 
-# Prompts are tokenized once in the main process; disabling Rust-side parallelism avoids the
-# fork-after-parallelism deadlock warning when DataLoader workers are used.
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 
 import argparse
@@ -88,7 +41,7 @@ GAUSSIAN_HEADS = ("gaussian", "gaussian_censored")
 LOGNORMAL_HEADS = ("lognormal", "lognormal_censored")
 PARAMETRIC_HEADS = (*GAUSSIAN_HEADS, *LOGNORMAL_HEADS)
 RANKING_LOSSES = ("pairwise", "pairwise_weighted", "listmle")
-POINT_LOSSES = ("mse_log", "l1")  # prediction files carry pred_len (tokens)
+POINT_LOSSES = ("mse_log", "l1")
 PRED_COLUMNS = ["conversation_id", "model", "prompt_len", "resp_len", "score"]
 TRAIN_LOG_COLUMNS = ["step", "epoch", "loss", "lr", "elapsed_s"]
 VAL_HISTORY_COLUMNS = ["step", "kendall_tau_b", "weighted_pairwise_acc"]
@@ -96,26 +49,15 @@ DIST_PRED_COLUMNS = ["pred_mean", *distmod.DEFAULT_QUANTILES]
 
 
 def val_history_columns(loss: str) -> list[str]:
-    """Monitoring columns: ranking metrics, plus NLL / CRPS for the distribution and L1 heads."""
+    """Columns of the validation history file."""
     extra = {"dist": ["val_nll", "val_crps"], "gaussian": ["val_nll", "val_crps"],
              "gaussian_censored": ["val_nll", "val_crps"], "lognormal_censored": ["val_nll", "val_crps"], "l1": ["val_crps"],
              "tie": ["val_crps"], "lognormal": ["val_nll", "val_crps"]}.get(loss, [])
     return VAL_HISTORY_COLUMNS + extra
 
 
-# --------------------------------------------------------------------------------------
-# Evaluation helpers (self-contained; lenrank.metrics is the reference implementation)
-# --------------------------------------------------------------------------------------
-
-
 def _weighted_pairwise_accuracy(lengths, scores) -> float:
-    """Fraction of pairs ordered correctly by score, each pair weighted by |L_i - L_j|.
-
-    Tied scores count 0.5; pairs with equal lengths have weight 0. Runs in O(n log^2 n) with
-    a vectorized bottom-up merge: items are sorted by length, and at each level every item in
-    the right half of a block is compared (via searchsorted on score ranks) with all items in
-    the left half, which are no longer than it. Each pair is counted at exactly one level.
-    """
+    """Share of pairs ordered correctly, weighted by the length gap."""
     L = np.asarray(lengths, dtype=np.float64).reshape(-1)
     s = np.asarray(scores, dtype=np.float64).reshape(-1)
     n = L.size
@@ -123,10 +65,10 @@ def _weighted_pairwise_accuracy(lengths, scores) -> float:
         return float("nan")
     order = np.argsort(L, kind="stable")
     a = L[order]
-    r = np.unique(s[order], return_inverse=True)[1].reshape(-1).astype(np.int64)  # dense ranks
+    r = np.unique(s[order], return_inverse=True)[1].reshape(-1).astype(np.int64)
     R = int(r.max()) + 1
     pos = np.arange(n, dtype=np.int64)
-    total = float(np.sum(a * pos - (np.cumsum(a) - a)))  # sum over i < j of (a_j - a_i)
+    total = float(np.sum(a * pos - (np.cumsum(a) - a)))
     if total <= 0:
         return float("nan")
     correct = 0.0
@@ -140,8 +82,8 @@ def _weighted_pairwise_accuracy(lengths, scores) -> float:
         csum = np.concatenate([[0.0], np.cumsum(al)])
         kb, ar = block[right] * R, a[right]
         base = np.searchsorted(kl, kb, side="left")
-        lo = np.searchsorted(kl, kb + r[right], side="left")  # left items with a lower score
-        hi = np.searchsorted(kl, kb + r[right], side="right")  # ... with a lower or equal score
+        lo = np.searchsorted(kl, kb + r[right], side="left")
+        hi = np.searchsorted(kl, kb + r[right], side="right")
         correct += float(np.sum(ar * (lo - base) - (csum[lo] - csum[base])))
         correct += 0.5 * float(np.sum(ar * (hi - lo) - (csum[hi] - csum[lo])))
         w *= 2
@@ -149,7 +91,7 @@ def _weighted_pairwise_accuracy(lengths, scores) -> float:
 
 
 def _weighted_pairwise_accuracy_bruteforce(lengths, scores) -> float:
-    """O(n^2) reference for `_weighted_pairwise_accuracy` (tests only)."""
+    """Slow O(n^2) version, for tests."""
     L = np.asarray(lengths, dtype=np.float64)
     s = np.asarray(scores, dtype=np.float64)
     dL = L[None, :] - L[:, None]
@@ -160,10 +102,7 @@ def _weighted_pairwise_accuracy_bruteforce(lengths, scores) -> float:
 
 
 def _within_model_metrics(lengths, scores, groups) -> dict[str, float]:
-    """Kendall tau-b and weighted pairwise accuracy within each model, count-weighted mean.
-
-    Ranking is evaluated within an answering model because each model has its own queue.
-    """
+    """Kendall tau-b and weighted pairwise accuracy within each model."""
     L = np.asarray(lengths, dtype=np.float64)
     s = np.asarray(scores, dtype=np.float64)
     g = np.asarray(groups)
@@ -186,13 +125,8 @@ def _within_model_metrics(lengths, scores, groups) -> dict[str, float]:
     return {"kendall_tau_b": wmean(taus), "weighted_pairwise_acc": wmean(waccs), "n": int(len(L))}
 
 
-# --------------------------------------------------------------------------------------
-# Device and precision
-# --------------------------------------------------------------------------------------
-
-
 def resolve_device(name: str = "auto") -> torch.device:
-    """auto: cuda > mps > cpu."""
+    """Pick the device (cuda, mps or cpu)."""
     if name == "auto":
         if torch.cuda.is_available():
             return torch.device("cuda")
@@ -204,11 +138,7 @@ def resolve_device(name: str = "auto") -> torch.device:
 
 
 def resolve_amp_dtype(device: torch.device, precision: str = "auto") -> torch.dtype | None:
-    """Autocast dtype, or None for fp32.
-
-    auto: bf16 on CUDA when supported (Ampere and newer), fp16 on older CUDA GPUs such as
-    the T4 (paired with a GradScaler), fp32 on MPS and CPU.
-    """
+    """Mixed-precision dtype, or None for fp32."""
     if precision == "fp32" or device.type != "cuda":
         if precision in ("bf16", "fp16") and device.type != "cuda":
             print(f"[train] --precision {precision} is CUDA-only; using fp32 on {device.type}")
@@ -217,8 +147,6 @@ def resolve_amp_dtype(device: torch.device, precision: str = "auto") -> torch.dt
         return torch.bfloat16
     if precision == "fp16":
         return torch.float16
-    # Native bf16 needs compute capability >= 8.0 (Ampere). torch.cuda.is_bf16_supported() also
-    # reports True for emulated bf16 on older GPUs such as the T4, which runs several times slower.
     return torch.bfloat16 if torch.cuda.get_device_capability()[0] >= 8 else torch.float16
 
 
@@ -229,7 +157,7 @@ def autocast_ctx(device: torch.device, amp_dtype: torch.dtype | None):
 
 
 def synchronize(device: torch.device) -> None:
-    """Wait for queued kernels so wall-clock timings are meaningful."""
+    """Wait for the GPU so timings are accurate."""
     if device.type == "cuda":
         torch.cuda.synchronize()
     elif device.type == "mps":
@@ -246,12 +174,7 @@ def empty_cache(device: torch.device) -> None:
 def set_seed(seed: int) -> None:
     random.seed(seed)
     np.random.seed(seed)
-    torch.manual_seed(seed)  # also seeds CUDA and MPS generators
-
-
-# --------------------------------------------------------------------------------------
-# Model, loss, optimizer
-# --------------------------------------------------------------------------------------
+    torch.manual_seed(seed)
 
 
 def make_loss_fn(
@@ -268,18 +191,14 @@ def make_loss_fn(
     tie_targets: torch.Tensor | None = None,
     lognormal_sigma_floor: float = lognormal.SIGMA_FLOOR,
 ) -> Callable[[torch.Tensor, dict], torch.Tensor]:
-    """Return f(model_output, batch) -> scalar loss. Pairs stay within `batch['group']`.
-
-    `censored` is a boolean array over the training rows, looked up with `batch['index']`.
-    """
+    """Build the loss function for the chosen head."""
     cens_t = None if censored is None else torch.from_numpy(np.asarray(censored, dtype=bool))
 
     def fn(out: torch.Tensor, batch: dict) -> torch.Tensor:
         if loss == "dist":
-            # Lengths and flags stay on the CPU: bins are assigned in float64 on the host.
             c = None if cens_t is None else cens_t[batch["index"]]
             return lossmod.dist_nll_loss(out, batch["resp_len"], c, dist_edges)
-        if loss == "tie":  # regression onto the prompt's fitted log-t parameters (z-scored)
+        if loss == "tie":
             return torch.nn.functional.mse_loss(out, tie_targets[batch["index"]].to(out.device))
         lengths = batch["resp_len"].to(out.device)
         if loss == "lognormal":
@@ -303,7 +222,6 @@ def make_loss_fn(
         if loss == "listmle":
             return lossmod.listmle_loss(out, lengths, group=group)
         if loss == "bucket":
-            # Bucket ids are computed on CPU, then moved (cheap; avoids device-specific ops).
             ids = lossmod.assign_buckets(batch["resp_len"], bucket_edges)
             return lossmod.bucket_ce_loss(out, ids.to(out.device))
         raise ValueError(f"unknown loss {loss!r}")
@@ -321,16 +239,7 @@ def init_head_bias(
     l1_scale: float,
     cap: float,
 ) -> None:
-    """Start the output layer at the training prior instead of at zero.
-
-    dist: bias = log of the (add-one smoothed) training bin frequencies, so the first step
-    predicts the marginal length distribution rather than a uniform one over 64 bins.
-    l1: bias = median training length / scale, the best constant under L1; a zero start
-    would sit about one target unit away and L1 gradients have constant size, so a small
-    fine-tuning learning rate would need many steps just to reach it. This follows the
-    prior-probability initialization of Lin et al., "Focal Loss for Dense Object Detection",
-    ICCV 2017 (Section 4.1).
-    """
+    """Start the output layer at the training prior."""
     bias = model.head.bias
     y = np.asarray(train_lengths, dtype=np.float64)
     if loss == "dist":
@@ -343,7 +252,7 @@ def init_head_bias(
 
 
 def make_optimizer(model: torch.nn.Module, lr: float, weight_decay: float) -> torch.optim.Optimizer:
-    """AdamW; biases and LayerNorm weights (all 1-D parameters) get no weight decay."""
+    """AdamW with no weight decay on biases and LayerNorm."""
     decay = [p for p in model.parameters() if p.requires_grad and p.ndim >= 2]
     no_decay = [p for p in model.parameters() if p.requires_grad and p.ndim < 2]
     groups = [{"params": decay, "weight_decay": weight_decay}, {"params": no_decay, "weight_decay": 0.0}]
@@ -351,7 +260,7 @@ def make_optimizer(model: torch.nn.Module, lr: float, weight_decay: float) -> to
 
 
 def linear_warmup_decay(optimizer: torch.optim.Optimizer, warmup_steps: int, total_steps: int):
-    """Linear warmup from 0 to the base lr, then linear decay to 0 at `total_steps`."""
+    """Linear warmup, then linear decay to zero."""
 
     def factor(step: int) -> float:
         if warmup_steps > 0 and step < warmup_steps:
@@ -359,11 +268,6 @@ def linear_warmup_decay(optimizer: torch.optim.Optimizer, warmup_steps: int, tot
         return max(0.0, (total_steps - step) / max(1, total_steps - warmup_steps))
 
     return torch.optim.lr_scheduler.LambdaLR(optimizer, factor)
-
-
-# --------------------------------------------------------------------------------------
-# Inference
-# --------------------------------------------------------------------------------------
 
 
 @torch.inference_mode()
@@ -379,14 +283,7 @@ def predict(
     postprocess: Callable[[torch.Tensor], torch.Tensor] | None = None,
     out_dim: int | None = None,
 ) -> tuple[np.ndarray, float]:
-    """Scores for every item of `ds` (float64, aligned with ds order) and examples/s.
-
-    Items are processed longest-first so that each batch holds prompts of similar length,
-    which minimizes padding; scores are scattered back to the original order. For the
-    bucket head the score is the expected bucket index. `postprocess` maps the float32 head
-    output to what is returned (e.g. softmax probabilities [N, out_dim] for the
-    distribution head).
-    """
+    """Scores for every item in a dataset."""
     was_training = model.training
     model.eval()
     order = np.argsort(-ds.n_tokens, kind="stable")
@@ -423,7 +320,7 @@ def bench_single_request(
     warmup: int = 10,
     seed: int = 0,
 ) -> dict[str, float]:
-    """Latency of one-prompt forward passes (host-to-device copy + forward + sync), in ms."""
+    """Time single-prompt forward passes, in ms."""
     if n <= 0 or len(ds) == 0:
         return {}
     was_training = model.training
@@ -451,7 +348,7 @@ def bench_single_request(
 
 
 def write_predictions(df: pd.DataFrame, scores: np.ndarray, path: Path, extra: dict | None = None) -> None:
-    """Prediction file: the base schema, then any `extra` columns in the given order."""
+    """Write the prediction file for one split."""
     out = df[PRED_COLUMNS[:-1]].copy()
     out["score"] = np.asarray(scores, dtype=np.float64)
     for name, col in (extra or {}).items():
@@ -460,7 +357,7 @@ def write_predictions(df: pd.DataFrame, scores: np.ndarray, path: Path, extra: d
 
 
 def save_epoch_model(path: Path, payload: dict) -> None:
-    """Publish an epoch model without replacing an existing, different snapshot."""
+    """Save the model of one epoch."""
     def verify_existing() -> None:
         existing = torch.load(path, map_location="cpu", weights_only=True)
         if (existing.keys() != payload.keys()
@@ -486,11 +383,6 @@ def save_epoch_model(path: Path, payload: dict) -> None:
         os.unlink(temp_name)
 
 
-# --------------------------------------------------------------------------------------
-# CLI
-# --------------------------------------------------------------------------------------
-
-
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--data_dir", default="data/processed")
@@ -499,7 +391,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--encoder", default="distilbert-base-uncased", help="Hub id or local directory")
     p.add_argument("--encoder_revision", default=None, help="optional Hugging Face model and tokenizer revision")
     p.add_argument("--pooling", default="mean", choices=["mean", "cls"])
-    p.add_argument("--dropout", type=float, default=0.1)
+    p.add_argument("--dropout", type=float, default=0.1, help="dropout on the pooled vector before the head")
+    p.add_argument("--encoder_dropout", type=float, default=None,
+                   help="dropout inside the encoder; default: the pretrained configuration")
     p.add_argument("--max_len", type=int, default=512, help="prompt truncation length (tokens)")
     p.add_argument("--batch_size", type=int, default=32)
     p.add_argument("--eval_batch_size", type=int, default=None, help="default: 2 x batch_size")
@@ -533,11 +427,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--log_every", type=int, default=50)
     p.add_argument("--eval_every_steps", type=int, default=None)
     p.add_argument("--eval_every_epoch", action="store_true", help="evaluate validation at each complete epoch")
-    p.add_argument("--select_best", default="none", choices=["none", "val_crps"],
+    p.add_argument("--select_best", default="none", choices=["none", "val_crps", "val_tau"],
                    help="val_crps: keep the weights of the complete epoch with the lowest validation CRPS and write "
-                        "the final predictions from them (distributional heads and l1; implies --eval_every_epoch)")
+                        "the final predictions from them (distributional heads and l1; implies --eval_every_epoch). "
+                        "val_tau: the same with the highest validation Kendall tau (any head)")
     p.add_argument("--patience", type=int, default=None,
-                   help="with --select_best: stop once this many epochs in a row have not improved validation CRPS")
+                   help="with --select_best: stop once this many epochs in a row have not improved the validation score")
     p.add_argument("--bench_bs1", type=int, default=200, help="single-prompt latency passes (0 to skip)")
     p.add_argument("--save_model", action="store_true")
     p.add_argument("--validation_only", action="store_true", help="do not load or evaluate the test split")
@@ -569,7 +464,7 @@ def main(argv: Sequence[str] | None = None, on_epoch_complete: Callable[[int], b
         raise ValueError("--lognormal_eval_policy applies only to --loss lognormal")
     evaluation_policy = args.lognormal_eval_policy if args.loss == "lognormal" else lognormal.CAP_POLICY
     if args.select_best != "none":
-        if "val_crps" not in val_history_columns(args.loss):
+        if args.select_best == "val_crps" and "val_crps" not in val_history_columns(args.loss):
             raise SystemExit(f"[train] --select_best {args.select_best} needs a head that logs val_crps, not {args.loss}")
         if args.max_eval is not None:
             raise SystemExit("[train] --select_best scores the full validation split; drop --max_eval")
@@ -585,7 +480,6 @@ def main(argv: Sequence[str] | None = None, on_epoch_complete: Callable[[int], b
         torch.backends.cudnn.allow_tf32 = True
     progress = not args.no_progress
 
-    # ---- data -------------------------------------------------------------------------
     train_all = load_split(args.data_dir, "train")
     models = list(args.models) if args.models else sorted(train_all["model"].unique())
     missing = [m for m in models if m not in set(train_all["model"].unique())]
@@ -598,7 +492,6 @@ def main(argv: Sequence[str] | None = None, on_epoch_complete: Callable[[int], b
     df_test = df_val.iloc[:0].copy() if args.validation_only else load_split(args.data_dir, "test", models)
     mon_pos = subsample_positions(df_val["model"], args.max_eval, args.data_seed)
 
-    # Censoring: an explicit `censored` column (generated data) when present, else resp_len >= cap.
     cap = float(args.cap)
 
     def censored_of(df: pd.DataFrame) -> np.ndarray:
@@ -637,7 +530,6 @@ def main(argv: Sequence[str] | None = None, on_epoch_complete: Callable[[int], b
     mon_ds = val_ds.subset(mon_pos)
     t_tok = time.perf_counter() - t_tok
 
-    # ---- loss-specific targets ----------------------------------------------------------
     train_L = df_train["resp_len"].to_numpy(dtype=np.float64)
     log_L = np.log1p(train_L)
     target_mean, target_std = float(log_L.mean()), float(log_L.std() + 1e-8)
@@ -662,8 +554,6 @@ def main(argv: Sequence[str] | None = None, on_epoch_complete: Callable[[int], b
         l1_scale = float(np.minimum(train_L, cap).mean())
     tie_stats, tie_targets = None, None
     if args.loss == "tie":
-        # TIE (Zheng et al., arXiv:2604.00499): fit a log-t to each training prompt's answers and
-        # regress the z-scored mu and log(1 + sigma); every row carries its prompt's targets.
         if "prompt_hash" not in df_train.columns:
             raise SystemExit("[train] --loss tie needs a prompt_hash column to group a prompt's answers")
         codes = pd.factorize(df_train["prompt_hash"])[0]
@@ -709,9 +599,8 @@ def main(argv: Sequence[str] | None = None, on_epoch_complete: Callable[[int], b
     warmup_steps = int(round(args.warmup_frac * total_steps))
     eval_bs = args.eval_batch_size or 2 * args.batch_size
 
-    # ---- model ----------------------------------------------------------------------------
     model = LengthRanker(args.encoder, n_outputs=n_outputs, pooling=args.pooling, dropout=args.dropout,
-                         revision=args.encoder_revision).to(device)
+                         encoder_dropout=args.encoder_dropout, revision=args.encoder_revision).to(device)
     encoder_revision = getattr(model.encoder.config, "_commit_hash", None)
     bias_init = args.head_bias_init == "prior" and args.loss in ("dist", "l1")
     if bias_init:
@@ -772,13 +661,12 @@ def main(argv: Sequence[str] | None = None, on_epoch_complete: Callable[[int], b
               f"test {cens_test.mean():.2%}" + (f"; bins={n_outputs}" if args.loss == "dist" else f"; l1_scale={l1_scale:.1f}")
               + f"; head bias init={'prior' if bias_init else 'zero'}")
 
-    # ---- train ----------------------------------------------------------------------------
     train_log: list[dict] = []
     val_history: list[dict] = []
     step, n_ex, n_tok = 0, 0, 0
     train_time = 0.0
     start_epoch = 0
-    best = {"value": math.inf, "epoch": 0, "step": 0, "state": None}  # lowest validation CRPS so far
+    best = {"value": math.inf, "epoch": 0, "step": 0, "state": None}
     if resume:
         checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=False)
         if (checkpoint["args"] != vars(args) or checkpoint["steps_per_epoch"] != steps_per_epoch
@@ -812,7 +700,7 @@ def main(argv: Sequence[str] | None = None, on_epoch_complete: Callable[[int], b
         """Point prediction in tokens for the regression heads."""
         if args.loss == "l1":
             return out * l1_scale
-        return np.expm1(out * target_std + target_mean)  # mse_log: invert the standardized log1p target
+        return np.expm1(out * target_std + target_mean)
 
     def to_scores(out: np.ndarray) -> np.ndarray:
         if args.loss == "lognormal":
@@ -826,7 +714,7 @@ def main(argv: Sequence[str] | None = None, on_epoch_complete: Callable[[int], b
         return distmod.mean_length(out, dist_edges) if args.loss == "dist" else out
 
     def prob_metrics(out: np.ndarray, y: np.ndarray, cens: np.ndarray, full: bool = False) -> dict:
-        """NLL / CRPS (and coverage when `full`) where the head defines them."""
+        """NLL and CRPS for heads that predict a distribution."""
         if args.loss == "lognormal":
             mu, sigma = out[:, 0], out[:, 1]
             eval_cap = cap if evaluation_policy == lognormal.CAP_POLICY else None
@@ -905,7 +793,7 @@ def main(argv: Sequence[str] | None = None, on_epoch_complete: Callable[[int], b
             attn = batch["attention_mask"].to(device, non_blocking=non_blocking)
             with autocast_ctx(device, amp_dtype):
                 out = model(ids, attn)
-            loss = loss_fn(out.float(), batch)  # losses accumulate in float32
+            loss = loss_fn(out.float(), batch)
             if not torch.isfinite(loss):
                 raise RuntimeError(f"non-finite {args.loss} loss at step {step}")
             scaler.scale(loss).backward()
@@ -925,7 +813,7 @@ def main(argv: Sequence[str] | None = None, on_epoch_complete: Callable[[int], b
 
             is_last = step >= total_steps or step - epoch_step0 >= epoch_steps
             if step % args.log_every == 0 or is_last:
-                mean_loss = float((running / running_n).item())  # .item() synchronizes the device
+                mean_loss = float((running / running_n).item())
                 running, running_n = torch.zeros((), device=device), 0
                 train_time += time.perf_counter() - t_seg
                 t_seg = time.perf_counter()
@@ -953,9 +841,10 @@ def main(argv: Sequence[str] | None = None, on_epoch_complete: Callable[[int], b
                 save_epoch_model(run_dir / "epochs" / f"epoch-{epoch + 1:04d}" / "model.pt",
                                  {**model_payload(), "epoch": epoch + 1, "step": step})
             if args.select_best != "none":
-                value = float(val_history[-1]["val_crps"])
+                value = (float(val_history[-1]["val_crps"]) if args.select_best == "val_crps"
+                         else -float(val_history[-1]["kendall_tau_b"]))
                 if not math.isfinite(value):
-                    raise FloatingPointError(f"nonfinite validation CRPS after epoch {epoch + 1}")
+                    raise FloatingPointError(f"nonfinite validation score after epoch {epoch + 1}")
                 if value < best["value"]:
                     best = {"value": value, "epoch": epoch + 1, "step": step,
                             "state": {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}}
@@ -978,7 +867,7 @@ def main(argv: Sequence[str] | None = None, on_epoch_complete: Callable[[int], b
                 stopped_early = step < total_steps
                 break
             if args.patience is not None and epoch + 1 - best["epoch"] >= args.patience:
-                print(f"[train] no validation CRPS improvement for {args.patience} epochs; stopping after epoch {epoch + 1}")
+                print(f"[train] no validation improvement for {args.patience} epochs; stopping after epoch {epoch + 1}")
                 stopped_early = step < total_steps
                 break
 
@@ -986,12 +875,10 @@ def main(argv: Sequence[str] | None = None, on_epoch_complete: Callable[[int], b
     print(f"[train] {step} steps, {n_ex} examples in {train_time:.1f}s: {train_ex_s:.1f} examples/s, "
           f"{n_tok / max(train_time, 1e-9):.0f} tokens/s")
 
-    # ---- final predictions: the end-of-training weights, or with --select_best the epoch with
-    # the lowest validation CRPS. The test split is never used to choose anything. ---------
     selected = best["state"] is not None
     if selected:
         model.load_state_dict(best["state"])
-        print(f"[train] selected epoch {best['epoch']} (step {best['step']}, val CRPS {best['value']:.4f})")
+        print(f"[train] selected epoch {best['epoch']} (step {best['step']}, {args.select_best} {abs(best['value']):.4f})")
     empty_cache(device)
     pred_kw = dict(postprocess=postprocess, out_dim=out_dim, progress=progress)
     val_out, val_infer_ex_s = predict(model, val_ds, collator, device, amp_dtype, eval_bs, desc="val", **pred_kw)
@@ -1004,7 +891,7 @@ def main(argv: Sequence[str] | None = None, on_epoch_complete: Callable[[int], b
         record_val(step, val_out[mon_pos], verbose=False)
 
     def prediction_columns(out: np.ndarray, df: pd.DataFrame, cens: np.ndarray) -> tuple[np.ndarray, dict]:
-        """score plus the extra prediction-file columns of the distribution and point heads."""
+        """Extra prediction columns for each head."""
         scores = to_scores(out)
         if args.loss not in ("dist", "tie", *PARAMETRIC_HEADS) and args.loss not in POINT_LOSSES:
             return scores, {}
@@ -1089,7 +976,8 @@ def main(argv: Sequence[str] | None = None, on_epoch_complete: Callable[[int], b
         "steps_per_epoch": steps_per_epoch,
         "stopped_early": stopped_early,
         "selection": ({"criterion": args.select_best, "selected_epoch": best["epoch"], "selected_step": best["step"],
-                       "val_crps": best["value"], "patience": args.patience,
+                       "val_crps": best["value"] if args.select_best == "val_crps" else None,
+                       "val_tau": -best["value"] if args.select_best == "val_tau" else None, "patience": args.patience,
                        "epochs_run": round(step / steps_per_epoch, 4)} if selected else None),
         "warmup_steps": warmup_steps,
         "eval_batch_size": eval_bs,

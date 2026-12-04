@@ -1,0 +1,9 @@
+{
+  "action": "launch",
+  "study": "arms-v1-tie",
+  "heads": ["tie"],
+  "arms": ["20x"],
+  "seeds": [0, 1, 2],
+  "epochs": 6,
+  "patience": 6
+}

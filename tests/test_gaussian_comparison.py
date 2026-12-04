@@ -14,8 +14,8 @@ def frame():
     return pd.DataFrame({
         "conversation_id": ["a-0", "a-1", "b-0"], "prompt_hash": ["a", "a", "b"],
         "sample_idx": [0, 1, 0], "resp_len": [10, 20, 200],
-        "censored": [False, False, True], "pred_mean": [-5, 50, 300],
-        "pred_sigma": [10, 20, 30],
+        "censored": [False, False, True], "pred_mean": [-5.0, 50.0, 300.0],
+        "pred_sigma": [10.0, 20.0, 30.0],
     })
 
 

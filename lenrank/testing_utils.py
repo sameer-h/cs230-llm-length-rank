@@ -1,9 +1,4 @@
-"""Offline fixtures for tests and smoke runs.
-
-Builds a tiny word-level tokenizer and a tiny randomly initialised DistilBERT so the
-full code path (tokenize -> encode -> score) runs without downloading anything.
-Real runs use `distilbert-base-uncased` and the `gpt2` tokenizer from the Hugging Face Hub.
-"""
+"""Small offline fixtures for tests."""
 from __future__ import annotations
 
 import os
@@ -14,8 +9,6 @@ import pandas as pd
 
 SPECIAL_TOKENS = ["[PAD]", "[UNK]", "[CLS]", "[SEP]", "[MASK]"]
 
-# Small vocabulary of words used by the synthetic data. Words in LONG_WORDS make
-# the synthetic response longer, words in SHORT_WORDS make it shorter.
 LONG_WORDS = ["essay", "explain", "detailed", "story", "write", "describe", "code", "article"]
 SHORT_WORDS = ["hi", "hello", "yes", "no", "thanks", "name", "one", "word"]
 FILLER_WORDS = [
@@ -26,7 +19,7 @@ VOCAB_WORDS = LONG_WORDS + SHORT_WORDS + FILLER_WORDS
 
 
 def build_tiny_tokenizer(save_dir: str | os.PathLike):
-    """Create and save a word-level PreTrainedTokenizerFast with BERT-style specials."""
+    """Create and save a tiny word-level tokenizer."""
     from tokenizers import Tokenizer, models, pre_tokenizers, processors
     from transformers import PreTrainedTokenizerFast
 
@@ -58,11 +51,7 @@ def build_tiny_tokenizer(save_dir: str | os.PathLike):
 
 
 def build_tiny_encoder(save_dir: str | os.PathLike, seed: int = 0) -> str:
-    """Save a tiny random DistilBERT plus the tiny tokenizer into `save_dir`.
-
-    The directory can be passed anywhere a Hub model id is expected
-    (e.g. `--encoder <save_dir>`).
-    """
+    """Save a tiny random DistilBERT plus the tiny tokenizer into `save_dir`."""
     import torch
     from transformers import DistilBertConfig, DistilBertModel
 
@@ -82,11 +71,7 @@ def build_tiny_encoder(save_dir: str | os.PathLike, seed: int = 0) -> str:
 
 
 def make_fake_processed(n: int = 600, models_: tuple[str, ...] = ("model-a", "model-b"), seed: int = 0) -> pd.DataFrame:
-    """Return a DataFrame in the processed schema (see README, "Data schema").
-
-    Response length is a learnable function of prompt words plus lognormal noise, so a
-    correct training loop should beat random ranking on held-out rows.
-    """
+    """Return a small DataFrame in the processed schema."""
     rng = np.random.default_rng(seed)
     rows = []
     for k in range(n):

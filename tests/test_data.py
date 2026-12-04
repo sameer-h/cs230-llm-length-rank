@@ -1,9 +1,4 @@
-"""End-to-end tests for the data pipeline: synthetic raw -> prepare -> analyze.
-
-The raw files mimic LMSYS-Chat-1M (Zheng et al., ICLR 2024); the label tokenizer is the tiny
-word-level tokenizer from lenrank.testing_utils, so token counts equal whitespace word counts.
-Filter decisions are re-derived here with plain Python (independent of the pyarrow kernels).
-"""
+"""Tests for the data pipeline."""
 from __future__ import annotations
 
 import json
@@ -71,7 +66,7 @@ def _is_error_reply(text: str) -> bool:
 
 
 def _reference(raw_rows: list[dict]) -> tuple[dict[str, int], list[dict], set[str]]:
-    """Plain-Python funnel: counts per step, surviving rows, and ids of rows that must be dropped."""
+    """Plain-Python version of the filter pipeline."""
     counts = Counter()
     kept, dropped = [], set()
     for r in raw_rows:
@@ -134,9 +129,6 @@ def pipe(tmp_path_factory):
     )
 
 
-# ----------------------------------------------------------------------------- synthetic + outputs
-
-
 def test_synthetic_schema(pipe):
     for p in pipe.raw_paths:
         schema = pq.read_schema(p)
@@ -160,16 +152,11 @@ def test_processed_schema_exact(pipe):
     assert pq.read_schema(pipe.proc / "duplicates.parquet").remove_metadata().equals(prep.DUPLICATES_SCHEMA)
 
 
-# ----------------------------------------------------------------------------- funnel
-
-
 def test_funnel_matches_independent_reference(pipe):
     funnel = {row["step"]: row["kept"] for row in pipe.stats["funnel"]}
     for step in FILTER_STEPS:
         assert funnel[step] == pipe.ref_counts[step], step
-    # Every word-level reply that survives the text filters has >= 1 token.
     assert funnel["resp_len_ge_1"] == funnel["not_error"]
-    # The synthetic data exercises every text filter.
     for row in pipe.stats["funnel"][1:5]:
         assert row["dropped"] > 0, row["step"]
 
@@ -185,7 +172,6 @@ def test_funnel_arithmetic(pipe):
     assert sum(c["total"] for c in per_model.values()) == n_dedup
     for c in per_model.values():
         assert c["train"] + c["val"] + c["test"] == c["total"]
-    # Rows in repeated groups = rows removed by dedup + one kept row per group.
     d = pipe.stats["duplicates"]
     assert d["n_rows"] == len(pipe.dups) == n_filtered - n_dedup + d["n_groups"]
 
@@ -203,14 +189,10 @@ def test_rows_and_token_counts_match_reference(pipe):
     out = pipe.all.set_index("conversation_id")
     assert set(out.index) == set(ref.index)
     joined = out.join(ref.add_suffix("_ref"))
-    # Word-level tokenizer without special tokens: token count == number of words.
     assert (joined["prompt_len"] == joined["prompt_len_ref"]).all()
     assert (joined["resp_len"] == joined["resp_len_ref"]).all()
     assert (joined["prompt"] == joined["prompt_ref"]).all()
     assert (out["resp_len"] >= 1).all()
-
-
-# ----------------------------------------------------------------------------- hashing, dedup, splits
 
 
 def test_prompt_hash_normalization(pipe):
@@ -246,7 +228,6 @@ def test_dedup_keeps_first_row_per_prompt_and_model(pipe):
     assert not pipe.all.duplicated(["prompt_hash", "model"]).any()
     first = pipe.ref_kept.drop_duplicates(["prompt_hash", "model"], keep="first")
     assert set(first["conversation_id"]) == set(pipe.all["conversation_id"])
-    # The same prompt is answered by several models (shared prompts for cross-model analysis).
     assert pipe.all.groupby("prompt_hash")["model"].nunique().max() > 1
 
 
@@ -262,7 +243,6 @@ def test_duplicates_parquet(pipe):
         got[key].sort_values(key).reset_index(drop=True), expected[key].sort_values(key).reset_index(drop=True),
         check_dtype=False,
     )
-    # Resampling noise: some repeated groups have different reply lengths.
     assert (got.groupby(["prompt_hash", "model"])["resp_len"].nunique() > 1).any()
 
 
@@ -271,7 +251,7 @@ def test_max_rows_and_file_streaming(pipe, tmp_path):
         [str(p) for p in pipe.raw_paths], tmp_path / "small", label_tokenizer=str(pipe.tok_dir),
         max_rows=1500, batch_size=128, read_rows=300, verbose=False,
     )
-    assert stats["funnel"][0]["kept"] == 1500  # crosses the first file boundary (1000 rows)
+    assert stats["funnel"][0]["kept"] == 1500
     assert sum(stats["splits"].values()) == stats["funnel"][-1]["kept"]
 
 
@@ -279,12 +259,9 @@ def test_token_counter_no_specials_no_truncation(pipe, capfd):
     counter = prep.TokenCounter(str(pipe.tok_dir))
     texts = ["hi hello", "", "hi " * 2000]
     assert counter(texts, batch_size=2).tolist() == [2, 0, 2000]
-    counter._backend = None  # Python tokenizer path
+    counter._backend = None
     assert counter(texts).tolist() == [2, 0, 2000]
     assert "longer than" not in capfd.readouterr().err
-
-
-# ----------------------------------------------------------------------------- analysis
 
 
 def test_cap_detected_on_capped_model_only(pipe):
@@ -305,14 +282,12 @@ def test_noise_ceiling_outputs(pipe):
     pooled = rows[an.POOLED]
     assert pooled["n_groups"] == pipe.stats["duplicates"]["n_groups"]
     assert pooled["n_rows"] == pipe.stats["duplicates"]["n_rows"]
-    # Repeated prompts are short and generic compared with the whole dataset.
     assert pooled["median_prompt_len_groups"] < pooled["median_prompt_len_model"]
-    # The synthetic generator ties length to prompt words, so replies to one prompt agree.
     assert 0.1 < pooled["kendall_tau_b"] < 1.0 and pooled["weighted_pairwise_acc"] > 0.6
     for key in ("kendall_tau_b", "spearman", "weighted_pairwise_acc", "icc_log"):
         assert pooled[f"{key}_lo"] <= pooled[key] <= pooled[f"{key}_hi"]
     assert abs(pooled["within_var_share_log"] + pooled["icc_log"] - 1) < 1e-9
-    assert len(nc["rows"]) >= 2  # at least one model passes min_groups=20, plus pooled
+    assert len(nc["rows"]) >= 2
     for model, r in rows.items():
         if model != an.POOLED:
             assert r["n_groups"] >= nc["settings"]["min_groups"]
@@ -352,7 +327,7 @@ def test_analysis_robust_to_tiny_models():
 def test_metrics_fallback_when_module_missing(pipe, monkeypatch, tmp_path):
     import sys
 
-    monkeypatch.setitem(sys.modules, "lenrank.metrics", None)  # makes the import fail
+    monkeypatch.setitem(sys.modules, "lenrank.metrics", None)
     fns, source = an._metric_functions()
     assert source.startswith("fallback")
     ds = an.analyze(pipe.proc, tmp_path, top_k=4, min_groups=20, n_boot=5, verbose=False)
@@ -360,10 +335,7 @@ def test_metrics_fallback_when_module_missing(pipe, monkeypatch, tmp_path):
     ref = json.loads((pipe.ana / "noise_ceiling.json").read_text())["rows"][-1]
     got = json.loads((tmp_path / "noise_ceiling.json").read_text())["rows"][-1]
     for key in ("kendall_tau_b", "spearman", "weighted_pairwise_acc", "icc_log"):
-        assert got[key] == pytest.approx(ref[key], abs=1e-9)  # same seed, same pairs
-
-
-# ----------------------------------------------------------------------------- statistical helpers
+        assert got[key] == pytest.approx(ref[key], abs=1e-9)
 
 
 def _wpa_bruteforce(L: np.ndarray, s: np.ndarray) -> float:
@@ -379,8 +351,8 @@ def test_fallback_weighted_accuracy_matches_bruteforce():
     rng = np.random.default_rng(0)
     for _ in range(20):
         n = int(rng.integers(2, 60))
-        L = rng.integers(1, 12, n).astype(float)  # many ties in lengths
-        s = rng.integers(0, 8, n).astype(float)  # many ties in scores
+        L = rng.integers(1, 12, n).astype(float)
+        s = rng.integers(0, 8, n).astype(float)
         if np.ptp(L) == 0:
             continue
         assert an._weighted_pairwise_accuracy(L, s) == pytest.approx(_wpa_bruteforce(L, s), abs=1e-12)
@@ -403,7 +375,6 @@ def test_draw_pairs_one_uniform_pair_per_group():
         a, b = an.draw_pairs(order, starts, sizes, np.arange(4), rng)
         assert (codes[a] == np.arange(4)).all() and (codes[b] == np.arange(4)).all() and (a != b).all()
         seen.update(zip(a[codes[a] == 1].tolist(), b[codes[b] == 1].tolist()))
-    # Group of size 3: all 6 ordered pairs, roughly equally often.
     assert len(seen) == 6 and min(seen.values()) > 3000 / 6 * 0.8
     a1, b1 = an.draw_pairs(order, starts, sizes, np.arange(4), np.random.default_rng(7))
     a2, b2 = an.draw_pairs(order, starts, sizes, np.arange(4), np.random.default_rng(7))
@@ -415,7 +386,7 @@ def test_icc_from_pairs():
     x = rng.normal(size=5000)
     assert an.icc_from_pairs(x, x) == pytest.approx(1.0)
     assert abs(an.icc_from_pairs(x, rng.normal(size=5000))) < 0.05
-    mu = rng.normal(size=20000)  # between variance 1, within variance 1 -> ICC 0.5
+    mu = rng.normal(size=20000)
     assert an.icc_from_pairs(mu + rng.normal(size=20000), mu + rng.normal(size=20000)) == pytest.approx(0.5, abs=0.03)
 
 
@@ -426,7 +397,6 @@ def test_detect_cap_hard_smeared_and_clean():
     hard = an.detect_cap(np.minimum(L, 512))
     assert hard["cap_suspect"] and hard["cap_len_est"] == 512
     assert hard["cap_excess_share"] == pytest.approx(np.mean(L >= 512), abs=0.03)
-    # Cap applied in the model's own tokenizer, counted with a different label tokenizer.
     smeared = np.where(L >= 512, np.rint(512 * rng.normal(0.9, 0.04, L.size)), L).astype(int)
     assert an.detect_cap(smeared)["cap_suspect"]
     assert not an.detect_cap(L[:50])["cap_suspect"]

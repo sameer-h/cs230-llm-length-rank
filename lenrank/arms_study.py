@@ -1,36 +1,7 @@
 """Compare the equal-budget training arms (1x / 4x / 20x) across heads and seeds.
 
-Reads the runs of one or more studies, <runs_dir>/<head>-<arm>-s<seed>/ (e.g. dist-4x-s1), each
-written by lenrank.train --select_best val_crps, and scores them on the shared test set
-(1,000 prompts x 20 answers). Outputs in <out_dir>:
+Log-normal runs are scored with full-support CRPS and cannot be mixed with cap-aware runs.
 
-    per_run.csv       one row per run: the lenrank.eval_dist metrics plus tail metrics and the
-                      epoch that validation selected
-    summary.csv/.md   mean and standard deviation over seeds for every (head, arm)
-    pairwise.csv      paired differences between arms (same head) and between heads (same arm)
-                      with bootstrap confidence intervals
-    val_history.csv   validation CRPS after every epoch of every run
-    study_meta.json   what was compared and how
-
-Tail metrics. The scheduler uses upper quantiles, so besides CRPS we report the pinball
-(quantile) loss of the predicted median, 90th and 95th percentile (Koenker and Bassett,
-"Regression Quantiles", Econometrica 1978), and the share of answers at or below the predicted
-90th / 95th percentile, which a calibrated model puts at 0.90 / 0.95. Predicted quantiles are
-clipped to [1, cap] and capped answers count as the cap, the convention CRPS uses here; a
-capped answer is "at or below" a quantile only when that quantile reaches the cap. A point
-forecast (L1) uses its one prediction for every quantile. The TIE baseline (head "tie",
-lenrank.logt) predicts a log-t distribution and is scored like the other distributions.
-Log-normal runs instead use exact observations, raw quantiles and full-support CRPS;
-mixing these with historical cap-aware runs is rejected.
-
-Paired bootstrap. Every run is scored on the same test prompts, so two settings are compared
-on per-prompt mean scores. Each replicate resamples the test prompts (shared by both sides)
-and, independently for each side, its seeds, both with replacement (Efron and Tibshirani, "An
-Introduction to the Bootstrap", 1993, ch. 16 for the paired case). The interval is the
-2.5% to 97.5% range of the replicated differences. With three seeds the seed component is
-rough and somewhat too small; the per-seed numbers in per_run.csv show the seed spread itself.
-
-CLI:
     python -m lenrank.arms_study --runs_dir results/arm_runs/study --out_dir results/arm_study
 """
 from __future__ import annotations
@@ -59,7 +30,7 @@ HEAD_ORDER = ("dist", "gaussian", "tie", "l1")
 
 
 def run_id(head: str, arm: str, seed: int) -> str:
-    """arm is 'arm_4x' or '4x'."""
+    """Name of a run, e.g. dist-4x-s0."""
     return f"{head}-{arm.removeprefix('arm_')}-s{int(seed)}"
 
 
@@ -73,13 +44,13 @@ def arm_key(arm: str) -> int:
 
 
 def pinball(y, q_pred, level: float) -> np.ndarray:
-    """Per-row pinball loss of the predicted level quantile: max(level * d, (level - 1) * d), d = y - q."""
+    """Per-row pinball loss of the predicted level quantile."""
     d = np.asarray(y, dtype=np.float64) - np.asarray(q_pred, dtype=np.float64)
     return np.maximum(level * d, (level - 1.0) * d)
 
 
 def quantile_predictions(r: dict, cap: float, levels=QUANTILE_LEVELS) -> np.ndarray:
-    """Raw quantiles for full-support runs; otherwise quantiles of capped service length."""
+    """Predicted quantiles: raw for full-support runs, otherwise clipped to [1, cap]."""
     df, kind = r["df"], r["kind"]
     levels = list(levels)
     if kind == "lognormal":
@@ -121,7 +92,7 @@ def per_row_crps(r: dict, cap: float) -> np.ndarray:
 
 
 def score_run(r: dict, cap: float) -> tuple[dict, pd.DataFrame]:
-    """Metrics row of one run and its per-prompt mean scores (index: prompt_hash, sorted)."""
+    """Metrics for one run, plus its per-prompt scores."""
     df = r["df"]
     if "prompt_hash" not in df.columns:
         raise ValueError(f"run {r['run']} has no prompt_hash column")
@@ -143,12 +114,7 @@ def score_run(r: dict, cap: float) -> tuple[dict, pd.DataFrame]:
 
 
 def paired_bootstrap(a, b, n_boot: int = 10_000, seed: int = 0, chunk: int = 500) -> dict:
-    """Difference mean(a) - mean(b) of per-prompt scores with a bootstrap interval.
-
-    a: [S_a, P] and b: [S_b, P], one row per seed and one column per test prompt (the same
-    prompts in the same order on both sides). Each replicate draws P prompts, used for both
-    sides, and S_a / S_b seeds, all with replacement.
-    """
+    """Difference mean(a) - mean(b) of per-prompt scores with a bootstrap interval."""
     a, b = np.atleast_2d(np.asarray(a, np.float64)), np.atleast_2d(np.asarray(b, np.float64))
     if a.shape[1] != b.shape[1]:
         raise ValueError("both sides need the same prompts")
@@ -208,7 +174,7 @@ def summary_markdown(summary: pd.DataFrame) -> str:
 
 
 def analyze(runs_dir, out_dir: str | Path, cap: float = 2048, n_boot: int = 10_000, seed: int = 0) -> dict:
-    """runs_dir: one directory of runs or several (run names must then be unique across them)."""
+    """Score every finished run and write the comparison tables."""
     dirs = [Path(runs_dir)] if isinstance(runs_dir, (str, Path)) else [Path(d) for d in runs_dir]
     out = Path(out_dir)
     where = {}
@@ -300,6 +266,43 @@ def analyze(runs_dir, out_dir: str | Path, cap: float = 2048, n_boot: int = 10_0
     print(summary_markdown(summary))
     print(f"[arms_study] wrote {out}")
     return {"per_run": per_run, "summary": summary, "pairwise": pairwise}
+
+
+def diagnostics(runs_dir, arms_dir: str | Path, out_dir: str | Path, cap: float = 2048, n_bins: int = 64) -> dict:
+    """Write the tables used by the diagnostic figures."""
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    loss = []
+    for d in [Path(x) for x in ([runs_dir] if isinstance(runs_dir, (str, Path)) else runs_dir)]:
+        for p in sorted(d.iterdir()):
+            info = parse_run_id(p.name)
+            if not (p.is_dir() and info and (p / "train_log.csv").exists()):
+                continue
+            log = pd.read_csv(p / "train_log.csv")
+            by_epoch = log.groupby(np.ceil(log["epoch"] - 1e-9).clip(lower=1).astype(int))["loss"]
+            loss.append(pd.DataFrame({**info, "epoch": by_epoch.mean().index, "train_loss": by_epoch.mean().to_numpy(),
+                                      "n_logged": by_epoch.size().to_numpy()}))
+    arms = sorted((p for p in Path(arms_dir).iterdir() if p.is_dir() and (p / "train.parquet").exists()),
+                  key=lambda p: arm_key(p.name.removeprefix("arm_")))
+    splits = {f"train_{p.name.removeprefix('arm_')}": p / "train.parquet" for p in arms}
+    splits.update(val=arms[0] / "val.parquet", test=arms[0] / "test.parquet")
+    edges = D.make_log_bins(cap, n_bins)
+    hist, stats = [], []
+    for name, path in splits.items():
+        frame = pd.read_parquet(path)
+        y = frame["resp_len"].to_numpy(np.float64)
+        prompts = frame["prompt_hash" if "prompt_hash" in frame.columns else "conversation_id"].nunique()
+        hist.append(pd.DataFrame({"split": name, "bin": np.arange(n_bins), "lower_edge": edges,
+                                  "count": np.bincount(D.bin_index(y, edges), minlength=n_bins)}))
+        stats.append({"split": name, "n": len(y), "n_prompts": prompts, "responses_per_prompt": len(y) / prompts,
+                      "mean": y.mean(), "median": np.median(y), "p10": np.quantile(y, 0.1), "p90": np.quantile(y, 0.9),
+                      "p99": np.quantile(y, 0.99), "capped_share": float((y >= cap).mean()),
+                      "prompt_len_median": float(frame["prompt_len"].median())})
+    tables = {"train_loss": pd.concat(loss, ignore_index=True), "lengths": pd.concat(hist, ignore_index=True),
+              "length_stats": pd.DataFrame(stats)}
+    for name, table in tables.items():
+        table.to_csv(out_dir / f"{name}.csv", index=False)
+    return tables
 
 
 def main(argv: list[str] | None = None) -> dict:

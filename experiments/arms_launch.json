@@ -1,10 +1,11 @@
 {
-  "action": "analyze",
-  "study": "arms-v1",
-  "heads": ["dist", "l1", "gaussian"],
-  "arms": ["1x", "4x", "20x"],
+  "action": "launch",
+  "study": "drop-v2-h05",
+  "heads": ["dist"],
+  "arms": ["1x"],
   "seeds": [0, 1, 2],
   "epochs": 6,
-  "patience": 6,
-  "include": ["arms-v1-tie"]
+  "patience": 3,
+  "arms_name": "qwen_arms_v2",
+  "overrides": {"dropout": 0.5}
 }

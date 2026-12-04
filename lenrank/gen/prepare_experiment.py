@@ -1,4 +1,4 @@
-"""Strict preparation and cap-hit reporting for generated Qwen experiment arms."""
+"""Build the training arms from the generated responses."""
 from __future__ import annotations
 
 import hashlib
@@ -7,7 +7,8 @@ from pathlib import Path
 
 import pandas as pd
 
-from lenrank.gen import ARMS, STAGES, STAGE_ORDER, TRAIN_STAGES, chunk_paths, read_stage, read_stage_config
+from lenrank.gen import (ARMS, STAGES, STAGE_ORDER, TRAIN_STAGES, chunk_paths, read_stage, read_stage_config,
+                         stage_target)
 from lenrank.gen.make_arms import make_arms
 
 
@@ -32,8 +33,9 @@ def cap_counts(rows: pd.DataFrame, cap: int) -> dict:
             "censored_below_cap": int((censored & ~hit).sum())}
 
 
-def prepare(gen_dir: str | Path, data_dir: str | Path, out_dir: str | Path, cap: int = 2048) -> dict:
-    """Build complete full-design arms; fail before publishing incomplete data."""
+def prepare(gen_dir: str | Path, data_dir: str | Path, out_dir: str | Path, cap: int = 2048,
+            train_scale: float = 1.0, eval_scale: float = 1.0) -> dict:
+    """Build the arms and stop if any stage is incomplete."""
     gen_dir, data_dir, out = Path(gen_dir), Path(data_dir), Path(out_dir)
     if out.exists():
         raise FileExistsError(f"refusing to overwrite {out}")
@@ -44,17 +46,19 @@ def prepare(gen_dir: str | Path, data_dir: str | Path, out_dir: str | Path, cap:
         cfg = read_stage_config(gen_dir, name)
         if cfg is None or cfg.get("settings", {}).get("max_tokens") != cap:
             raise ValueError(f"{name}: missing or inconsistent max_tokens")
-        if cfg.get("n_prompts") != stage.n_prompts or cfg.get("settings", {}).get("size_scale") != 1.0:
-            raise ValueError(f"{name}: expected the complete unscaled design")
+        scale = float(train_scale if name in TRAIN_STAGES else eval_scale)
+        n_prompts = stage_target(stage, scale)
+        if cfg.get("n_prompts") != n_prompts or cfg.get("settings", {}).get("size_scale") != scale:
+            raise ValueError(f"{name}: expected the complete design at scale {scale:g}")
         paths = chunk_paths(gen_dir, name)
         rows = read_stage(gen_dir, name, columns)
-        if rows is None or len(rows) != stage.n_gen or rows.duplicated(["prompt_hash", "sample_idx"]).any():
+        if rows is None or len(rows) != n_prompts * stage.n_samples or rows.duplicated(["prompt_hash", "sample_idx"]).any():
             raise ValueError(f"{name}: missing or duplicate generated responses")
-        if not rows["rank"].between(0, stage.n_prompts - 1).all() or not rows["sample_idx"].between(stage.sample_start, stage.sample_end - 1).all():
+        if not rows["rank"].between(0, n_prompts - 1).all() or not rows["sample_idx"].between(stage.sample_start, stage.sample_end - 1).all():
             raise ValueError(f"{name}: rank or sample index out of bounds")
         if rows.groupby("rank")["prompt_hash"].nunique().ne(1).any() or rows.groupby("prompt_hash")["rank"].nunique().ne(1).any():
             raise ValueError(f"{name}: inconsistent prompt rank mapping")
-        if rows["rank"].nunique() != stage.n_prompts or rows.groupby("rank")["sample_idx"].nunique().ne(stage.n_samples).any():
+        if rows["rank"].nunique() != n_prompts or rows.groupby("rank")["sample_idx"].nunique().ne(stage.n_samples).any():
             raise ValueError(f"{name}: incomplete rank/sample coverage")
         if rows["resp_len"].isna().any() or (rows["resp_len"] < 0).any() or rows["finish_reason"].isna().any():
             raise ValueError(f"{name}: invalid response metadata")
@@ -75,7 +79,8 @@ def prepare(gen_dir: str | Path, data_dir: str | Path, out_dir: str | Path, cap:
         raise ValueError("prompt hashes overlap between train, validation and test")
 
     summary = make_arms(gen_dir, data_dir, out)
-    if not all(summary["arms"][arm]["complete"] and summary["arms"][arm]["full_design"] for arm in ARMS):
+    scaled = train_scale != 1.0 or eval_scale != 1.0
+    if not all(summary["arms"][arm]["complete"] and (scaled or summary["arms"][arm]["full_design"]) for arm in ARMS):
         raise ValueError("arm builder did not produce the complete design")
     source = {"train": pd.concat([stages[s] for s in TRAIN_STAGES], ignore_index=True),
               "val": stages["val"], "test": stages["test"]}

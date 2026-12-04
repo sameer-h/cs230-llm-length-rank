@@ -1,4 +1,4 @@
-"""End-to-end tests for lenrank.train, lenrank.baselines and lenrank.data.dataset (CPU, tiny encoder)."""
+"""Tests for training, the baselines and the dataset code."""
 from __future__ import annotations
 
 import json
@@ -37,12 +37,12 @@ def env(tmp_path_factory):
 def run_train(env, loss, run_name, *extra):
     argv = ["--data_dir", env["data"], "--encoder", env["enc"], "--loss", loss, "--run_name", run_name,
             "--out_dir", env["out"], "--no_progress", "--bench_bs1", "20", "--log_every", "10",
-            "--device", "cpu", *extra]  # CPU keeps tests deterministic on Macs with MPS and on GPU hosts
+            "--device", "cpu", *extra]
     return train.main(argv)
 
 
 def expected_columns(loss=None):
-    """Base schema; distribution and point heads append their extra columns."""
+    """Columns each head writes to its prediction file."""
     if loss in train.GAUSSIAN_HEADS:
         return PRED_COLUMNS + ["prompt_hash", "censored", "pred_mean", "pred_sigma", "pred_capped_mean",
                                *D.DEFAULT_QUANTILES]
@@ -69,9 +69,6 @@ def check_pred_file(path, split_df, loss=None):
     return pred
 
 
-# ----------------------------------------------------------------------------- train.py
-
-
 @pytest.mark.parametrize("loss", train.LOSSES)
 def test_train_end_to_end_writes_schema(env, loss):
     res = run_train(env, loss, f"e2e_{loss}", "--lr", "1e-3", "--max_steps", "30", "--eval_every_steps", "15",
@@ -81,7 +78,7 @@ def test_train_end_to_end_writes_schema(env, loss):
         assert not (Path(run_dir) / "epochs").exists()
     val_df = pd.read_parquet(f"{env['data']}/val.parquet")
     test_df = pd.read_parquet(f"{env['data']}/test.parquet")
-    check_pred_file(f"{run_dir}/val.parquet", val_df, loss)  # full val, not the monitoring subset
+    check_pred_file(f"{run_dir}/val.parquet", val_df, loss)
     pred = check_pred_file(f"{run_dir}/test.parquet", test_df, loss)
 
     log = pd.read_csv(f"{run_dir}/train_log.csv")
@@ -142,8 +139,8 @@ def test_single_model_run_and_train_cap(env):
 def test_weighted_pairwise_accuracy_matches_bruteforce():
     rng = np.random.default_rng(0)
     for n in [2, 3, 5, 8, 17, 64, 131]:
-        L = rng.integers(1, 20, size=n).astype(float)  # ties in lengths
-        s = rng.integers(0, 6, size=n).astype(float)  # ties in scores
+        L = rng.integers(1, 20, size=n).astype(float)
+        s = rng.integers(0, 6, size=n).astype(float)
         fast = train._weighted_pairwise_accuracy(L, s)
         slow = train._weighted_pairwise_accuracy_bruteforce(L, s)
         assert fast == pytest.approx(slow, rel=1e-12), n
@@ -164,8 +161,8 @@ def test_head_bias_prior_initialization(env):
     prior = torch.softmax(model.head.bias.detach(), dim=0).numpy()
     counts = np.bincount(D.bin_index(np.minimum(y, 2048), edges), minlength=64)
     np.testing.assert_allclose(prior, (counts + 1) / (counts.sum() + 64), rtol=1e-5)
-    assert prior.argmax() == D.bin_index([40.0], edges)[0]  # 40, 40, 41 share the most frequent bin
-    assert prior[-1] == np.sort(prior)[-2]  # two censored rows -> overflow is the next most likely
+    assert prior.argmax() == D.bin_index([40.0], edges)[0]
+    assert prior[-1] == np.sort(prior)[-2]
     scalar = LengthRanker(env["enc"], n_outputs=1)
     train.init_head_bias(scalar, "l1", y, cens, None, 100.0, 2048)
     assert scalar.head.bias.item() == pytest.approx(np.median(np.minimum(y, 2048)) / 100.0)
@@ -178,9 +175,6 @@ def test_device_and_precision_resolution_on_cpu():
     assert train.resolve_amp_dtype(torch.device("cpu"), "bf16") is None
 
 
-# ----------------------------------------------------------------------------- dataset
-
-
 def test_dataset_dynamic_padding_truncation_and_conditioning(env):
     from transformers import AutoTokenizer
 
@@ -188,7 +182,7 @@ def test_dataset_dynamic_padding_truncation_and_conditioning(env):
     df = make_fake_processed(40, seed=1)
     df.loc[0, "prompt"] = " ".join(["essay"] * 50)
     ds = PromptDataset(df, tok, max_len=16, condition_on_model=True, model_to_id={"model-a": 0, "model-b": 1})
-    assert ds.n_tokens.max() == 16  # truncated, including [CLS] and [SEP]
+    assert ds.n_tokens.max() == 16
     assert format_inputs(df.iloc[:1], True)[0].startswith(f"[{df.loc[0, 'model']}] ")
     item = ds[1]
     assert item["input_ids"][1] == tok.convert_tokens_to_ids(f"[{df.loc[1, 'model']}]")
@@ -210,14 +204,14 @@ def test_batch_by_model_sampler():
     groups = np.array([0] * 70 + [1] * 45 + [2] * 1)
     s = EpochBatchSampler(groups, batch_size=16, by_group=True, seed=0, min_batch=2)
     batches = list(s)
-    assert len(batches) == len(s) == 5 + 3  # 70 -> 4 full + 6, 45 -> 2 full + 13, singleton dropped
+    assert len(batches) == len(s) == 5 + 3
     for b in batches:
         assert len(set(groups[b])) == 1 and len(b) >= 2
     assert sorted(i for b in batches for i in b) == list(range(115))
     s.set_epoch(1)
-    assert [list(b) for b in s] != batches  # reshuffled each epoch
+    assert [list(b) for b in s] != batches
     s.set_epoch(0)
-    assert [list(b) for b in s] == batches  # reproducible
+    assert [list(b) for b in s] == batches
     mixed = EpochBatchSampler(groups, batch_size=16, by_group=False, seed=0)
     assert len(list(mixed)) == len(mixed) == 8 and any(len(set(groups[b])) > 1 for b in mixed)
 
@@ -229,9 +223,6 @@ def test_subsample_positions_per_model_and_deterministic():
     np.testing.assert_array_equal(pos, subsample_positions(models, 20, seed=0))
     assert np.all(np.diff(pos) > 0)
     np.testing.assert_array_equal(subsample_positions(models, None), np.arange(60))
-
-
-# ----------------------------------------------------------------------------- baselines
 
 
 def test_baselines_write_outputs_and_oracle_is_perfect(env):
@@ -263,9 +254,6 @@ def test_baselines_train_cap_matches_train_py_subset(env):
     assert (pd.read_parquet(f"{out}/prompt_len_lr_cap100/test.parquet")["score"].notna()).all()
 
 
-# ----------------------------------------------------------------------------- epoch selection
-
-
 @pytest.mark.parametrize("loss", ["dist", "gaussian", "l1"])
 def test_select_best_writes_predictions_from_the_best_validation_epoch(env, loss):
     res = run_train(env, loss, f"best_{loss}", "--lr", "3e-3", "--epochs", "4", "--select_best", "val_crps",
@@ -273,27 +261,25 @@ def test_select_best_writes_predictions_from_the_best_validation_epoch(env, loss
     run_dir, meta = res["run_dir"], res["meta"]
     hist = pd.read_csv(f"{run_dir}/val_history.csv")
     steps = meta["steps_per_epoch"]
-    assert hist["step"].tolist() == [steps * (k + 1) for k in range(4)]  # one row per epoch, none added at the end
+    assert hist["step"].tolist() == [steps * (k + 1) for k in range(4)]
     sel = meta["selection"]
     best = int(hist["val_crps"].to_numpy().argmin())
     assert sel["criterion"] == "val_crps" and sel["selected_epoch"] == best + 1 and sel["selected_step"] == steps * (best + 1)
     assert sel["val_crps"] == pytest.approx(hist["val_crps"].iloc[best]) and sel["epochs_run"] == 4
-    # The reported validation metrics and the saved weights are those of the selected epoch.
     assert meta["val_dist_metrics"]["crps"] == pytest.approx(sel["val_crps"], rel=1e-6)
     state = torch.load(f"{run_dir}/model.pt", weights_only=True)["state_dict"]
     assert all(torch.isfinite(v).all() for v in state.values() if v.is_floating_point())
-    if loss == "gaussian":  # the final model is the selected epoch's snapshot
+    if loss == "gaussian":
         snap = torch.load(f"{run_dir}/epochs/epoch-{best + 1:04d}/model.pt", weights_only=True)["state_dict"]
         assert all(torch.equal(state[k], snap[k]) for k in state)
 
 
 def test_select_best_differs_from_the_last_epoch_when_validation_gets_worse(env):
-    # A large learning rate on a tiny training set overfits within a few epochs.
     common = ("--lr", "1e-2", "--epochs", "6", "--max_train", "40", "--batch_size", "8", "--seed", "1")
     last = run_train(env, "gaussian", "sel_last", *common, "--eval_every_epoch")
     best = run_train(env, "gaussian", "sel_best", *common, "--select_best", "val_crps")
     hist = pd.read_csv(f"{best['run_dir']}/val_history.csv")
-    pd.testing.assert_frame_equal(hist, pd.read_csv(f"{last['run_dir']}/val_history.csv"))  # same training trajectory
+    pd.testing.assert_frame_equal(hist, pd.read_csv(f"{last['run_dir']}/val_history.csv"))
     assert last["meta"]["selection"] is None
     assert best["meta"]["val_dist_metrics"]["crps"] == pytest.approx(hist["val_crps"].min(), rel=1e-6)
     assert last["meta"]["val_dist_metrics"]["crps"] == pytest.approx(hist["val_crps"].iloc[-1], rel=1e-6)
@@ -310,7 +296,7 @@ def test_patience_stops_early_and_keeps_the_best_epoch(env):
     sel = res["meta"]["selection"]
     best = int(hist["val_crps"].to_numpy().argmin())
     assert sel["selected_epoch"] == best + 1
-    if len(hist) < 12:  # stopped early: exactly `patience` epochs after the best one
+    if len(hist) < 12:
         assert res["meta"]["stopped_early"] and len(hist) == best + 1 + 2 and sel["epochs_run"] == len(hist)
 
 
@@ -319,3 +305,30 @@ def test_select_best_rejects_heads_without_validation_crps(env):
         run_train(env, "listmle", "sel_bad", "--select_best", "val_crps")
     with pytest.raises(SystemExit, match="patience"):
         run_train(env, "dist", "sel_bad2", "--patience", "2")
+
+
+def test_select_best_by_validation_tau_for_a_ranking_head(env):
+    res = run_train(env, "listmle", "best_tau", "--lr", "3e-3", "--epochs", "4", "--select_best", "val_tau")
+    hist = pd.read_csv(f"{res['run_dir']}/val_history.csv")
+    sel = res["meta"]["selection"]
+    best = int(hist["kendall_tau_b"].to_numpy().argmax())
+    assert len(hist) == 4 and sel["criterion"] == "val_tau" and sel["selected_epoch"] == best + 1
+    assert sel["val_tau"] == pytest.approx(hist["kendall_tau_b"].iloc[best]) and sel["val_crps"] is None
+    assert res["meta"]["val_metrics"]["kendall_tau_b"] == pytest.approx(sel["val_tau"], abs=1e-9)
+
+
+def test_encoder_dropout_reaches_every_dropout_inside_the_encoder(env):
+    from lenrank.models.encoder import LengthRanker
+
+    def rates(model):
+        return {m.p for m in model.encoder.modules() if isinstance(m, torch.nn.Dropout)}
+
+    plain = LengthRanker(env["enc"], n_outputs=64, dropout=0.4)
+    assert plain.dropout.p == 0.4 and rates(plain) and 0.3 not in rates(plain)
+    model = LengthRanker(env["enc"], n_outputs=64, dropout=0.4, encoder_dropout=0.3)
+    assert rates(model) == {0.3} and model.dropout.p == 0.4
+    assert model.encoder.config.dropout == 0.3 and model.encoder.config.attention_dropout == 0.3
+    with pytest.raises(ValueError, match="encoder_dropout"):
+        LengthRanker(env["enc"], n_outputs=64, encoder_dropout=1.0)
+    args = train.parse_args(["--loss", "dist", "--encoder_dropout", "0.2"])
+    assert args.encoder_dropout == 0.2 and train.parse_args(["--loss", "dist"]).encoder_dropout is None

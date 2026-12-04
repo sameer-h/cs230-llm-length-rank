@@ -1,0 +1,11 @@
+{
+  "action": "launch",
+  "study": "arms-v2-tie",
+  "heads": ["tie"],
+  "arms": ["20x"],
+  "seeds": [0, 1, 2],
+  "epochs": 6,
+  "patience": 3,
+  "arms_name": "qwen_arms_v2",
+  "wait_hours": 8
+}

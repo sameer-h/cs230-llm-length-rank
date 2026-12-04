@@ -1,8 +1,4 @@
-"""Run the existing Qwen generation pipeline on Modal and persist chunks to a Volume.
-
-The Volume must contain the processed LMSYS splits at ``/data/processed``. Generated
-chunks, prompt manifests, and throughput logs are written under ``/data/qwen_gen``.
-"""
+"""Run generation on Modal and save chunks to a Volume."""
 from __future__ import annotations
 
 import argparse

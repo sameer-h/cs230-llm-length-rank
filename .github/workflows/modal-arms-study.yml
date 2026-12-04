@@ -1,6 +1,4 @@
-# Submits the arm study to Modal whenever experiments/arms_launch.json changes on this branch.
-# Needs the repository secrets MODAL_TOKEN_ID and MODAL_TOKEN_SECRET. The job only submits a
-# detached Modal app and exits; progress is in /data/arm_studies/<study>/status.json on the Volume.
+# Submits experiments/arms_launch.json to Modal. Needs the MODAL_TOKEN_ID and MODAL_TOKEN_SECRET secrets.
 name: modal-arms-study
 on:
   push:
